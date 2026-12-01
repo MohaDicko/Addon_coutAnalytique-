@@ -20,7 +20,7 @@
 	  <EventHandlers>
 		<EventHandler EventType="VALIDATE" />
 		<EventHandler EventType="CHOOSE_FROM_LIST" />
-		<EventHandler EventType="LOST_FOCUS" />
+		<EventHandler EventType="FORM_CLOSE" />
 	  </EventHandlers>
 	</Form>
 	<!-- Commandes fournisseurs -->
@@ -28,7 +28,7 @@
 	  <EventHandlers>
 		<EventHandler EventType="VALIDATE" />
 		<EventHandler EventType="CHOOSE_FROM_LIST" />
-		<EventHandler EventType="LOST_FOCUS" />
+		<EventHandler EventType="FORM_CLOSE" />
 	  </EventHandlers>
 	</Form>
 	<!-- Réception de marchandises -->
@@ -36,7 +36,7 @@
 	  <EventHandlers>
 		<EventHandler EventType="VALIDATE" />
 		<EventHandler EventType="CHOOSE_FROM_LIST" />
-		<EventHandler EventType="LOST_FOCUS" />
+		<EventHandler EventType="FORM_CLOSE" />
 	  </EventHandlers>
 	</Form>
 	<!-- Livraisons -->
@@ -44,7 +44,7 @@
 	  <EventHandlers>
 		<EventHandler EventType="VALIDATE" />
 		<EventHandler EventType="CHOOSE_FROM_LIST" />
-		<EventHandler EventType="LOST_FOCUS" />
+		<EventHandler EventType="FORM_CLOSE" />
 	  </EventHandlers>
 	</Form>
 	<!-- Factures clients -->
@@ -52,7 +52,7 @@
 	  <EventHandlers>
 		<EventHandler EventType="VALIDATE" />
 		<EventHandler EventType="CHOOSE_FROM_LIST" />
-		<EventHandler EventType="LOST_FOCUS" />
+		<EventHandler EventType="FORM_CLOSE" />
 	  </EventHandlers>
 	</Form>
 	<!-- Factures fournisseurs -->
@@ -60,7 +60,7 @@
 	  <EventHandlers>
 		<EventHandler EventType="VALIDATE" />
 		<EventHandler EventType="CHOOSE_FROM_LIST" />
-		<EventHandler EventType="LOST_FOCUS" />
+		<EventHandler EventType="FORM_CLOSE" />
 	  </EventHandlers>
 	</Form>
   </Forms>

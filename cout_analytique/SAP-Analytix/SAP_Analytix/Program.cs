@@ -1,9 +1,11 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Windows.Forms;
 using SAPbobsCOM;
 using SAPbouiCOM;
@@ -41,9 +43,91 @@ namespace SAP_Analytix
         public static SAPbouiCOM.Application sboApplication;
         public static SAPbobsCOM.Company oCompany;
 
+        // Mode interactif (true quand exécuté avec SAP B1 et la boucle WinForms, false en --selftest)
+        private static bool _isInteractiveMode = false;
+
+        // Garde anti-réentrance : empêche un événement déclenché par l'add-on de se re-déclencher
+        private static bool _isProcessingEvent = false;
+
         // Mémorise le dernier article sélectionné via ChooseFromList par ligne
         private static string _lastSelectedItemCode = string.Empty;
         private static int _lastSelectedRow = -1;
+
+        // =====================================================================
+        // CACHES MÉMOIRE (éliminent les requêtes SQL et scans COM répétitifs)
+        // =====================================================================
+
+        private static readonly TimeSpan CostCenterCacheTtl = TimeSpan.FromMinutes(5);
+        private static readonly TimeSpan ItemCacheTtl = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan PendingVerificationTtl = TimeSpan.FromSeconds(3);
+        private const int MaxItemCacheEntries = 2000;
+
+        private sealed class CostCenterEntry
+        {
+            public string Code;
+            public string Name;
+            public int DimCode;
+        }
+
+        private sealed class CachedItemEntry
+        {
+            public ItemAnalyticalData Data;
+            public DateTime CachedAtUtc;
+        }
+
+        private sealed class FormColumnLayout
+        {
+            public readonly Dictionary<int, string> DimensionColumns = new Dictionary<int, string>();
+            public readonly Dictionary<string, bool> CheckedMatrixColumns = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            public readonly Dictionary<string, List<Tuple<string, string>>> ComboValidValuesCache = new Dictionary<string, List<Tuple<string, string>>>(StringComparer.OrdinalIgnoreCase);
+            public bool CustomUdfChecked;
+            public string CustomUdfColumn = string.Empty;
+            public bool FullScanCompleted;
+            public DateTime CachedAtUtc = DateTime.UtcNow;
+        }
+
+        private sealed class PendingRowVerification
+        {
+            public string FormUID;
+            public string FormTypeEx;
+            public int Row;
+            public string ItemCode;
+            public DateTime CreatedAtUtc;
+        }
+
+        private enum WriteCellOutcome
+        {
+            Failed,
+            AlreadyUpToDate,
+            Written
+        }
+
+        // Cache des colonnes analytiques réellement présentes dans OITM (découvertes 1 seule fois via CUFD)
+        private static bool _oitmSchemaInitialized = false;
+        private static List<string> _oitmAnalyticalColumns = null;
+
+        // Cache global OOCR + OPRC (centres de coûts / règles de répartition)
+        private static bool _costCenterCacheLoaded = false;
+        private static DateTime _costCenterCacheLoadedAtUtc = DateTime.MinValue;
+        private static readonly Dictionary<string, CostCenterEntry> _costCenterByKey =
+            new Dictionary<string, CostCenterEntry>(StringComparer.OrdinalIgnoreCase);
+
+        // Cache court par ItemCode
+        private static readonly Dictionary<string, CachedItemEntry> _itemAnalyticalCache =
+            new Dictionary<string, CachedItemEntry>(StringComparer.OrdinalIgnoreCase);
+
+        // Cache des colonnes analytiques découvertes par FormUID (évite de scanner les ~150 colonnes à chaque ligne)
+        private static readonly Dictionary<string, FormColumnLayout> _formColumnCache =
+            new Dictionary<string, FormColumnLayout>(StringComparer.Ordinal);
+
+        // Vérification différée post-CFL (au cas où SAP écrase le centre de coût juste après et_CHOOSE_FROM_LIST)
+        private static readonly Dictionary<string, PendingRowVerification> _pendingVerifications =
+            new Dictionary<string, PendingRowVerification>(StringComparer.Ordinal);
+        private static System.Windows.Forms.Timer _verificationTimer;
+
+        // Journalisation asynchrone non-bloquante (ne fige jamais le thread UI de SAP)
+        private static readonly ConcurrentQueue<string> _logQueue = new ConcurrentQueue<string>();
+        private static int _logFlushScheduled = 0;
 
         // Colonnes UDF personnalisées candidates sur les lignes de documents
         public static readonly string[] CandidateCustomUdfCols = new string[]
@@ -125,15 +209,66 @@ namespace SAP_Analytix
 
         private static string LogFilePath => Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "SAP_Analytix_debug.log");
 
+        /// <summary>
+        /// Réinitialise tous les caches en mémoire (utile au changement de société et pour les tests unitaires).
+        /// </summary>
+        public static void ResetCaches()
+        {
+            _oitmSchemaInitialized = false;
+            _oitmAnalyticalColumns = null;
+            _costCenterCacheLoaded = false;
+            _costCenterCacheLoadedAtUtc = DateTime.MinValue;
+            _costCenterByKey.Clear();
+            _itemAnalyticalCache.Clear();
+            _formColumnCache.Clear();
+            _pendingVerifications.Clear();
+            _lastSelectedItemCode = string.Empty;
+            _lastSelectedRow = -1;
+            _isProcessingEvent = false;
+        }
+
         public static void Log(string message)
         {
             try
             {
-                File.AppendAllText(LogFilePath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}{Environment.NewLine}");
+                _logQueue.Enqueue($"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}");
+                if (Interlocked.CompareExchange(ref _logFlushScheduled, 1, 0) == 0)
+                {
+                    ThreadPool.QueueUserWorkItem(_ => FlushLogQueue());
+                }
             }
             catch
             {
-                // Ignorer les erreurs d'écriture du journal
+                // Ignorer les erreurs de mise en file du journal
+            }
+        }
+
+        private static void FlushLogQueue()
+        {
+            try
+            {
+                var sb = new StringBuilder();
+                while (_logQueue.TryDequeue(out string line))
+                {
+                    sb.AppendLine(line);
+                }
+
+                if (sb.Length > 0)
+                {
+                    File.AppendAllText(LogFilePath, sb.ToString());
+                }
+            }
+            catch
+            {
+                // Ignorer les erreurs d'écriture disque
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _logFlushScheduled, 0);
+                if (!_logQueue.IsEmpty && Interlocked.CompareExchange(ref _logFlushScheduled, 1, 0) == 0)
+                {
+                    ThreadPool.QueueUserWorkItem(_ => FlushLogQueue());
+                }
             }
         }
 
@@ -145,11 +280,13 @@ namespace SAP_Analytix
                 // Mode d'auto-test hors-ligne pour valider toute la logique C# sans SAP ouvert
                 if (args != null && args.Length > 0 && args[0] == "--selftest")
                 {
+                    _isInteractiveMode = false;
                     Environment.ExitCode = SelfTestRunner.RunAllTests();
                     return;
                 }
 
-                Log("Démarrage de SAP_Analytix (Support multi-axes 1 à 5)...");
+                _isInteractiveMode = true;
+                Log("Démarrage de SAP_Analytix (Optimisé : EventFilters + Caches mémoire + Multi-axes 1 à 5)...");
 
                 // 1. Récupération de la chaîne de connexion passée par SAP B1
                 string connectionString = string.Empty;
@@ -200,12 +337,22 @@ namespace SAP_Analytix
 
                 Log($"Connecté à la société : {oCompany.CompanyName} ({oCompany.CompanyDB})");
 
-                // 4. Abonnement aux événements UI et Cycle de vie de l'application
+                // 4. Préchargement des métadonnées OITM (CUFD) et du référentiel OOCR/OPRC en mémoire
+                EnsureOitmSchemaLoaded();
+                EnsureCostCenterCacheLoaded(forceRefresh: true);
+
+                // 5. Filtrage natif SAP B1 (indispensable pour éviter les ralentissements UI globaux)
+                ConfigureEventFilters();
+
+                // 6. Initialisation du timer STA de vérification post-CFL (80ms)
+                InitializeVerificationTimer();
+
+                // 7. Abonnement aux événements UI et Cycle de vie de l'application
                 sboApplication.ItemEvent += new _IApplicationEvents_ItemEventEventHandler(SBO_Application_ItemEvent);
                 sboApplication.AppEvent += new _IApplicationEvents_AppEventEventHandler(SBO_Application_AppEvent);
 
                 sboApplication.StatusBar.SetText(
-                    "SAP_Analytix connecté avec succès (Gestion analytique 5 axes active)",
+                    "SAP_Analytix connecté avec succès (Gestion analytique optimisée active)",
                     BoMessageTime.bmt_Short,
                     BoStatusBarMessageType.smt_Success);
 
@@ -224,6 +371,213 @@ namespace SAP_Analytix
         }
 
         /// <summary>
+        /// Configure le filtre d'événements UI API directement côté client SAP Business One.
+        /// Sans ce filtre, SAP envoie 100 % des événements de toute l'application en COM RPC synchrone.
+        /// </summary>
+        private static void ConfigureEventFilters()
+        {
+            EventFilters oFilters = null;
+            try
+            {
+                oFilters = new EventFilters();
+
+                BoEventTypes[] watchedEvents = new[]
+                {
+                    BoEventTypes.et_CHOOSE_FROM_LIST,
+                    BoEventTypes.et_VALIDATE,
+                    BoEventTypes.et_FORM_CLOSE
+                };
+
+                foreach (BoEventTypes evtType in watchedEvents)
+                {
+                    EventFilter oFilter = null;
+                    try
+                    {
+                        oFilter = oFilters.Add(evtType);
+                        foreach (string formType in FormConfigurations.Keys)
+                        {
+                            oFilter.AddEx(formType);
+                        }
+                    }
+                    finally
+                    {
+                        ReleaseCom(ref oFilter);
+                    }
+                }
+
+                sboApplication.SetFilter(oFilters);
+                Log($"EventFilters SAP B1 configurés ({watchedEvents.Length} types d'événements, {FormConfigurations.Count} formulaires).");
+            }
+            catch (Exception ex)
+            {
+                Log("Avertissement ConfigureEventFilters : " + ex.Message);
+            }
+            finally
+            {
+                ReleaseCom(ref oFilters);
+            }
+        }
+
+        private static void InitializeVerificationTimer()
+        {
+            if (!_isInteractiveMode)
+                return;
+
+            _verificationTimer = new System.Windows.Forms.Timer
+            {
+                Interval = 80
+            };
+            _verificationTimer.Tick += VerificationTimer_Tick;
+        }
+
+        private static void SchedulePostCflVerification(string formUID, string formTypeEx, int row, string itemCode)
+        {
+            string key = BuildPendingKey(formUID, row);
+            _pendingVerifications[key] = new PendingRowVerification
+            {
+                FormUID = formUID,
+                FormTypeEx = formTypeEx,
+                Row = row,
+                ItemCode = itemCode,
+                CreatedAtUtc = DateTime.UtcNow
+            };
+
+            if (_isInteractiveMode && _verificationTimer != null)
+            {
+                _verificationTimer.Stop();
+                _verificationTimer.Start();
+            }
+        }
+
+        private static string BuildPendingKey(string formUID, int row) => $"{formUID}#{row}";
+
+        private static bool HasPendingVerification(string formUID, int row)
+        {
+            string key = BuildPendingKey(formUID, row);
+            if (_pendingVerifications.TryGetValue(key, out PendingRowVerification pending))
+            {
+                if ((DateTime.UtcNow - pending.CreatedAtUtc) <= PendingVerificationTtl)
+                    return true;
+
+                _pendingVerifications.Remove(key);
+            }
+            return false;
+        }
+
+        private static void ClearPendingVerification(string formUID, int row)
+        {
+            _pendingVerifications.Remove(BuildPendingKey(formUID, row));
+        }
+
+        private static void ClearFormState(string formUID)
+        {
+            if (string.IsNullOrEmpty(formUID))
+                return;
+
+            _formColumnCache.Remove(formUID);
+
+            if (_pendingVerifications.Count > 0)
+            {
+                var keysToRemove = new List<string>();
+                string prefix = formUID + "#";
+                foreach (string key in _pendingVerifications.Keys)
+                {
+                    if (key.StartsWith(prefix, StringComparison.Ordinal))
+                        keysToRemove.Add(key);
+                }
+                foreach (string key in keysToRemove)
+                {
+                    _pendingVerifications.Remove(key);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Vérifie après 80 ms que SAP B1 n'a pas écrasé les codes analytiques juste après un ChooseFromList.
+        /// Si les cellules contiennent déjà la bonne valeur (cas majoritaire), ne fait aucune écriture (< 1 ms).
+        /// </summary>
+        private static void VerificationTimer_Tick(object sender, EventArgs e)
+        {
+            if (_verificationTimer != null)
+                _verificationTimer.Stop();
+
+            if (_isProcessingEvent || _pendingVerifications.Count == 0 || sboApplication == null)
+                return;
+
+            var snapshot = new List<PendingRowVerification>(_pendingVerifications.Values);
+            _pendingVerifications.Clear();
+
+            var groupedByForm = new Dictionary<string, List<PendingRowVerification>>(StringComparer.Ordinal);
+            DateTime now = DateTime.UtcNow;
+            foreach (PendingRowVerification item in snapshot)
+            {
+                if ((now - item.CreatedAtUtc) > PendingVerificationTtl)
+                    continue;
+
+                if (!groupedByForm.TryGetValue(item.FormUID, out List<PendingRowVerification> list))
+                {
+                    list = new List<PendingRowVerification>();
+                    groupedByForm[item.FormUID] = list;
+                }
+                list.Add(item);
+            }
+
+            _isProcessingEvent = true;
+            try
+            {
+                foreach (KeyValuePair<string, List<PendingRowVerification>> formGroup in groupedByForm)
+                {
+                    string formUID = formGroup.Key;
+                    List<PendingRowVerification> rows = formGroup.Value;
+                    if (rows.Count == 0 || !FormConfigurations.TryGetValue(rows[0].FormTypeEx, out FormConfig config))
+                        continue;
+
+                    SAPbouiCOM.Form oForm = null;
+                    SAPbouiCOM.Matrix oMatrix = null;
+                    try
+                    {
+                        oForm = sboApplication.Forms.Item(formUID);
+                        oMatrix = (SAPbouiCOM.Matrix)oForm.Items.Item(config.MatrixUID).Specific;
+                        int rowCount = oMatrix.RowCount;
+
+                        foreach (PendingRowVerification entry in rows)
+                        {
+                            if (entry.Row <= 0 || entry.Row > rowCount)
+                                continue;
+
+                            ItemAnalyticalData data = GetAnalyticalDataFromItem(entry.ItemCode);
+                            if (data != null && data.HasAnyValue)
+                            {
+                                ApplyAnalyticalDataToRowInternal(
+                                    formUID,
+                                    oForm,
+                                    oMatrix,
+                                    config,
+                                    entry.Row,
+                                    data,
+                                    BoEventTypes.et_VALIDATE,
+                                    emitStatusIfAlreadySet: false);
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // Le formulaire a pu être fermé entre-temps
+                    }
+                    finally
+                    {
+                        ReleaseCom(ref oMatrix);
+                        ReleaseCom(ref oForm);
+                    }
+                }
+            }
+            finally
+            {
+                _isProcessingEvent = false;
+            }
+        }
+
+        /// <summary>
         /// Gestion des événements du cycle de vie de SAP Business One (fermeture, changement de société)
         /// </summary>
         public static void SBO_Application_AppEvent(BoAppEventTypes EventType)
@@ -234,6 +588,7 @@ namespace SAP_Analytix
                 case BoAppEventTypes.aet_CompanyChanged:
                 case BoAppEventTypes.aet_LanguageChanged:
                 case BoAppEventTypes.aet_ServerTerminition:
+                    ResetCaches();
                     System.Windows.Forms.Application.Exit();
                     break;
             }
@@ -251,6 +606,17 @@ namespace SAP_Analytix
                 if (pVal == null || pVal.BeforeAction)
                     return;
 
+                // Nettoyage immédiat du cache de colonnes à la fermeture d'un document
+                if (pVal.EventType == BoEventTypes.et_FORM_CLOSE)
+                {
+                    ClearFormState(FormUID);
+                    return;
+                }
+
+                // Évite toute réentrance déclenchée par les écritures de l'add-on lui-même
+                if (_isProcessingEvent)
+                    return;
+
                 if (string.IsNullOrEmpty(pVal.FormTypeEx) || !FormConfigurations.TryGetValue(pVal.FormTypeEx, out FormConfig config))
                     return;
 
@@ -261,14 +627,16 @@ namespace SAP_Analytix
                 if (!isItemColumn)
                     return;
 
-                bool isTriggerEvent =
-                    pVal.EventType == BoEventTypes.et_CHOOSE_FROM_LIST ||
-                    (pVal.EventType == BoEventTypes.et_VALIDATE && pVal.ItemChanged) ||
-                    pVal.EventType == BoEventTypes.et_LOST_FOCUS ||
-                    pVal.EventType == BoEventTypes.et_COMBO_SELECT;
+                bool isCflEvent = pVal.EventType == BoEventTypes.et_CHOOSE_FROM_LIST;
+                bool isValidateEvent =
+                    pVal.EventType == BoEventTypes.et_VALIDATE &&
+                    (pVal.ItemChanged || HasPendingVerification(FormUID, pVal.Row));
 
-                if (!isTriggerEvent)
+                // On ne déclenche PLUS sur et_LOST_FOCUS (cause majeure de freezes à la navigation)
+                if (!isCflEvent && !isValidateEvent)
                     return;
+
+                _isProcessingEvent = true;
 
                 SAPbouiCOM.Form oForm = null;
                 SAPbouiCOM.Matrix oMatrix = null;
@@ -279,36 +647,49 @@ namespace SAP_Analytix
                     oForm = sboApplication.Forms.Item(FormUID);
                     oMatrix = (SAPbouiCOM.Matrix)oForm.Items.Item(config.MatrixUID).Specific;
 
-                    if (pVal.Row > oMatrix.RowCount)
+                    int rowCount = oMatrix.RowCount;
+                    if (pVal.Row > rowCount)
                         return;
 
-                    string itemCode = string.Empty;
+                    // Liste des couples (Ligne, CodeArticle) à traiter (supporte la sélection multiple dans CFL)
+                    var rowsToProcess = new List<Tuple<int, string>>();
 
-                    // Si c'est un ChooseFromList, récupérer l'ItemCode depuis SelectedObjects
-                    if (pVal.EventType == BoEventTypes.et_CHOOSE_FROM_LIST)
+                    if (isCflEvent)
                     {
                         try
                         {
                             IChooseFromListEvent oCFLEvento = (IChooseFromListEvent)pVal;
                             DataTable oDataTable = oCFLEvento.SelectedObjects;
-                            if (oDataTable != null && oDataTable.Rows.Count > 0)
+                            if (oDataTable != null && oDataTable.Rows != null && oDataTable.Rows.Count > 0)
                             {
-                                itemCode = Convert.ToString(oDataTable.GetValue("ItemCode", 0))?.Trim() ?? string.Empty;
-                                if (!string.IsNullOrEmpty(itemCode))
+                                int selectedCount = oDataTable.Rows.Count;
+                                for (int idx = 0; idx < selectedCount; idx++)
                                 {
-                                    _lastSelectedItemCode = itemCode;
-                                    _lastSelectedRow = pVal.Row;
+                                    int targetRow = pVal.Row + idx;
+                                    string selectedCode = Convert.ToString(oDataTable.GetValue("ItemCode", idx))?.Trim() ?? string.Empty;
+                                    if (!string.IsNullOrEmpty(selectedCode))
+                                    {
+                                        rowsToProcess.Add(Tuple.Create(targetRow, selectedCode));
+                                    }
+                                }
+
+                                if (rowsToProcess.Count > 0)
+                                {
+                                    _lastSelectedRow = rowsToProcess[0].Item1;
+                                    _lastSelectedItemCode = rowsToProcess[0].Item2;
                                 }
                             }
                         }
                         catch
                         {
-                            // Fallback sur la lecture de la cellule
+                            // Fallback sur la lecture de la cellule ci-dessous
                         }
                     }
 
-                    if (string.IsNullOrEmpty(itemCode))
+                    // Fallback lecture cellule si pas de CFL ou CFL vide
+                    if (rowsToProcess.Count == 0)
                     {
+                        string itemCode = string.Empty;
                         try
                         {
                             oEditItem = (SAPbouiCOM.EditText)oMatrix.GetCellSpecific(config.ItemCodeCol, pVal.Row);
@@ -318,31 +699,89 @@ namespace SAP_Analytix
                         {
                             // Ignorer
                         }
-                    }
 
-                    if (string.IsNullOrEmpty(itemCode) && _lastSelectedRow == pVal.Row && !string.IsNullOrEmpty(_lastSelectedItemCode))
-                    {
-                        itemCode = _lastSelectedItemCode;
-                    }
-
-                    if (string.IsNullOrEmpty(itemCode))
-                        return;
-
-                    ItemAnalyticalData analyticalData = GetAnalyticalDataFromItem(itemCode);
-
-                    if (analyticalData == null || !analyticalData.HasAnyValue)
-                    {
-                        if (pVal.EventType != BoEventTypes.et_LOST_FOCUS)
+                        if (string.IsNullOrEmpty(itemCode) && _lastSelectedRow == pVal.Row && !string.IsNullOrEmpty(_lastSelectedItemCode))
                         {
-                            string msg = $"SAP_Analytix : Aucun code analytique défini sur l'article '{itemCode}'.";
-                            Log(msg);
-                            sboApplication.StatusBar.SetText(msg, BoMessageTime.bmt_Short, BoStatusBarMessageType.smt_Warning);
+                            itemCode = _lastSelectedItemCode;
                         }
-                        return;
+
+                        if (!string.IsNullOrEmpty(itemCode))
+                        {
+                            rowsToProcess.Add(Tuple.Create(pVal.Row, itemCode));
+                        }
                     }
 
-                    // Affectation sur tous les axes analytiques concernés (1 à 5) et/ou l'UDF personnalisé
-                    ApplyAnalyticalDataToRow(oForm, oMatrix, config, pVal.Row, analyticalData, pVal.EventType);
+                    if (rowsToProcess.Count == 0)
+                        return;
+
+                    // Pré-résolution des données analytiques (quasi instantané grâce aux caches)
+                    var resolvedRows = new List<Tuple<int, string, ItemAnalyticalData>>(rowsToProcess.Count);
+                    foreach (Tuple<int, string> pair in rowsToProcess)
+                    {
+                        int targetRow = pair.Item1;
+                        string itemCode = pair.Item2;
+                        ItemAnalyticalData analyticalData = GetAnalyticalDataFromItem(itemCode);
+
+                        if (analyticalData == null || !analyticalData.HasAnyValue)
+                        {
+                            if (rowsToProcess.Count == 1)
+                            {
+                                string msg = $"SAP_Analytix : Aucun code analytique défini sur l'article '{itemCode}'.";
+                                Log(msg);
+                                sboApplication.StatusBar.SetText(msg, BoMessageTime.bmt_Short, BoStatusBarMessageType.smt_Warning);
+                            }
+                            continue;
+                        }
+
+                        resolvedRows.Add(Tuple.Create(targetRow, itemCode, analyticalData));
+                    }
+
+                    if (resolvedRows.Count == 0)
+                        return;
+
+                    // Si plusieurs lignes (multi-sélection CFL), on fige le formulaire une seule fois pour tout le lot
+                    bool batchFreeze = resolvedRows.Count > 1;
+                    bool batchFrozen = false;
+                    try
+                    {
+                        if (batchFreeze)
+                        {
+                            batchFrozen = TryFreezeForm(oForm, true);
+                        }
+
+                        foreach (Tuple<int, string, ItemAnalyticalData> item in resolvedRows)
+                        {
+                            if (item.Item1 <= rowCount)
+                            {
+                                ApplyAnalyticalDataToRowInternal(
+                                    FormUID,
+                                    oForm,
+                                    oMatrix,
+                                    config,
+                                    item.Item1,
+                                    item.Item3,
+                                    pVal.EventType,
+                                    emitStatusIfAlreadySet: false,
+                                    alreadyFrozen: batchFrozen);
+                            }
+
+                            if (isCflEvent)
+                            {
+                                SchedulePostCflVerification(FormUID, pVal.FormTypeEx, item.Item1, item.Item2);
+                            }
+                            else
+                            {
+                                ClearPendingVerification(FormUID, item.Item1);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        if (batchFrozen)
+                        {
+                            TryFreezeForm(oForm, false);
+                        }
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -357,17 +796,35 @@ namespace SAP_Analytix
                     ReleaseCom(ref oEditItem);
                     ReleaseCom(ref oMatrix);
                     ReleaseCom(ref oForm);
+                    _isProcessingEvent = false;
                 }
             }
             catch (Exception ex)
             {
+                _isProcessingEvent = false;
                 Log("Erreur globale ItemEvent : " + ex.Message);
                 sboApplication?.StatusBar?.SetText("Erreur Add-on : " + ex.Message, BoMessageTime.bmt_Short, BoStatusBarMessageType.smt_Error);
             }
         }
 
+        private static bool TryFreezeForm(SAPbouiCOM.Form oForm, bool freeze)
+        {
+            if (oForm == null)
+                return false;
+            try
+            {
+                oForm.Freeze(freeze);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         /// <summary>
-        /// Applique les codes analytiques de l'article sur les colonnes correspondantes (Axes 1 à 5 + UDF) de la ligne
+        /// Applique les codes analytiques de l'article sur les colonnes correspondantes (Axes 1 à 5 + UDF) de la ligne.
+        /// Signature publique conservée pour compatibilité.
         /// </summary>
         public static bool ApplyAnalyticalDataToRow(
             SAPbouiCOM.Form oForm,
@@ -377,8 +834,44 @@ namespace SAP_Analytix
             ItemAnalyticalData data,
             BoEventTypes eventType)
         {
-            List<string> appliedSummary = new List<string>();
+            string formUID = string.Empty;
+            try
+            {
+                formUID = oForm?.UniqueID ?? string.Empty;
+            }
+            catch
+            {
+                formUID = string.Empty;
+            }
+
+            return ApplyAnalyticalDataToRowInternal(
+                formUID,
+                oForm,
+                oMatrix,
+                config,
+                row,
+                data,
+                eventType,
+                emitStatusIfAlreadySet: true,
+                alreadyFrozen: false);
+        }
+
+        private static bool ApplyAnalyticalDataToRowInternal(
+            string formUID,
+            SAPbouiCOM.Form oForm,
+            SAPbouiCOM.Matrix oMatrix,
+            FormConfig config,
+            int row,
+            ItemAnalyticalData data,
+            BoEventTypes eventType,
+            bool emitStatusIfAlreadySet,
+            bool alreadyFrozen = false)
+        {
+            List<string> writtenSummary = new List<string>();
+            List<string> alreadySetSummary = new List<string>();
             bool anyColumnFound = false;
+
+            FormColumnLayout layout = GetOrCreateFormLayout(formUID);
 
             // Liste des variantes de valeur à essayer (code brut, code OcrCode résolu, libellé OcrName résolu)
             List<string> BuildCandidates(string primaryVal, bool includeGlobalResolved)
@@ -406,7 +899,23 @@ namespace SAP_Analytix
                 return list;
             }
 
-            // 1. Remplir les colonnes d'axes analytiques standard SAP (Dimensions 1 à 5 : Direction commerciale, Maintenance, Support, etc.)
+            // Prépare les cibles (colUID, label, candidateValues) avant de geler le formulaire
+            var targets = new List<Tuple<string, string, List<string>>>();
+            var targetedCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            void AddTarget(string colUID, string summaryLabel, List<string> candidates)
+            {
+                if (string.IsNullOrEmpty(colUID) || candidates == null || candidates.Count == 0)
+                    return;
+
+                anyColumnFound = true;
+                if (targetedCols.Add(colUID))
+                {
+                    targets.Add(Tuple.Create(colUID, summaryLabel, candidates));
+                }
+            }
+
+            // 1. Colonnes d'axes analytiques standard SAP (Dimensions 1 à 5 : Direction commerciale, Maintenance, Support, etc.)
             foreach (KeyValuePair<int, string> kvp in data.DimensionValues)
             {
                 int dimCode = kvp.Key;
@@ -414,94 +923,140 @@ namespace SAP_Analytix
                 if (string.IsNullOrEmpty(costCenter))
                     continue;
 
-                string dimColUID = FindColumnForDimension(oMatrix, dimCode);
+                string dimColUID = FindColumnForDimensionCached(oMatrix, layout, dimCode);
                 if (!string.IsNullOrEmpty(dimColUID))
                 {
-                    anyColumnFound = true;
-                    if (WriteValueToMatrixCell(oMatrix, dimColUID, row, BuildCandidates(costCenter, includeGlobalResolved: false)))
-                    {
-                        appliedSummary.Add($"Axe {dimCode}: '{costCenter}' (col {dimColUID})");
-                    }
+                    AddTarget(dimColUID, $"Axe {dimCode}: '{costCenter}' (col {dimColUID})", BuildCandidates(costCenter, includeGlobalResolved: false));
                 }
             }
 
-            // 2. Si l'article possède des champs UDF spécifiques (ex: U_DirComm, U_Maintenance, U_Support) qui existent aussi sur la ligne
+            // 2. Champs UDF spécifiques sur OITM (ex: U_DirComm, U_Maintenance, U_Support) qui existent aussi sur la ligne
             foreach (KeyValuePair<string, string> udfKvp in data.AllUdfValues)
             {
                 if (string.Equals(udfKvp.Key, "U_Analytique", StringComparison.OrdinalIgnoreCase))
                     continue;
 
-                if (ColumnExistsInMatrix(oMatrix, udfKvp.Key))
+                if (ColumnExistsInMatrixCached(oMatrix, layout, udfKvp.Key))
                 {
-                    anyColumnFound = true;
-                    if (WriteValueToMatrixCell(oMatrix, udfKvp.Key, row, BuildCandidates(udfKvp.Value, includeGlobalResolved: false)))
-                    {
-                        appliedSummary.Add($"{udfKvp.Key}: '{udfKvp.Value}'");
-                    }
+                    AddTarget(udfKvp.Key, $"{udfKvp.Key}: '{udfKvp.Value}'", BuildCandidates(udfKvp.Value, includeGlobalResolved: false));
                 }
             }
 
-            // 3. Remplir la colonne UDF principale (ex: U_DocAnalytique) si elle existe sur la ligne
+            // 3. Colonne UDF principale (ex: U_DocAnalytique) si elle existe sur la ligne
             if (!string.IsNullOrEmpty(data.CustomUdfValue))
             {
                 List<string> customCandidates = BuildCandidates(data.CustomUdfValue, includeGlobalResolved: true);
-                string udfColUID = FindCustomUdfColumnUID(oMatrix, config.CostCenterCol);
+                string udfColUID = FindCustomUdfColumnUIDCached(oMatrix, layout, config.CostCenterCol);
                 if (!string.IsNullOrEmpty(udfColUID))
                 {
-                    anyColumnFound = true;
-                    if (WriteValueToMatrixCell(oMatrix, udfColUID, row, customCandidates))
-                    {
-                        appliedSummary.Add($"{udfColUID}: '{data.CustomUdfValue}'");
-                    }
+                    AddTarget(udfColUID, $"{udfColUID}: '{data.CustomUdfValue}'", customCandidates);
                 }
                 else if (!anyColumnFound)
                 {
                     // Repli générique sur n'importe quelle colonne analytique disponible dans la matrice
-                    string fallbackColUID = FindTargetColumnUID(oMatrix, config.CostCenterCol);
+                    string fallbackColUID = FindTargetColumnUIDCached(oMatrix, layout, config.CostCenterCol);
                     if (!string.IsNullOrEmpty(fallbackColUID))
                     {
-                        anyColumnFound = true;
-                        if (WriteValueToMatrixCell(oMatrix, fallbackColUID, row, customCandidates))
-                        {
-                            appliedSummary.Add($"{fallbackColUID}: '{data.CustomUdfValue}'");
-                        }
+                        AddTarget(fallbackColUID, $"{fallbackColUID}: '{data.CustomUdfValue}'", customCandidates);
                     }
                 }
             }
 
             if (!anyColumnFound)
             {
-                if (eventType != BoEventTypes.et_LOST_FOCUS)
+                // Si aucune colonne trouvée et que le cache a plus de 3s, on l'invalide pour la prochaine tentative
+                if (layout != null && (DateTime.UtcNow - layout.CachedAtUtc).TotalSeconds > 3)
                 {
-                    string msg = $"SAP_Analytix : Colonnes analytiques introuvables ou masquées dans [{config.FormName}]. Activez les axes (1 à 5) ou '{config.CostCenterCol}' dans Paramètres de formulaire.";
-                    Log(msg);
-                    sboApplication.StatusBar.SetText(msg, BoMessageTime.bmt_Short, BoStatusBarMessageType.smt_Error);
+                    _formColumnCache.Remove(formUID);
                 }
+
+                string msg = $"SAP_Analytix : Colonnes analytiques introuvables ou masquées dans [{config.FormName}]. Activez les axes (1 à 5) ou '{config.CostCenterCol}' dans Paramètres de formulaire.";
+                Log(msg);
+                sboApplication.StatusBar.SetText(msg, BoMessageTime.bmt_Short, BoStatusBarMessageType.smt_Error);
                 return false;
             }
 
-            if (appliedSummary.Count > 0)
+            // Écriture dans les cellules : on ne gèle le formulaire que si au moins une écriture est nécessaire
+            bool localFrozen = false;
+            try
             {
-                string successMsg = $"[{config.FormName}] Code analytique appliqué ligne {row} -> {string.Join(", ", appliedSummary)}";
+                foreach (Tuple<string, string, List<string>> target in targets)
+                {
+                    WriteCellOutcome outcome = WriteValueToMatrixCell(
+                        oMatrix,
+                        layout,
+                        target.Item1,
+                        row,
+                        target.Item3,
+                        beforeWrite: () =>
+                        {
+                            if (!alreadyFrozen && !localFrozen)
+                            {
+                                localFrozen = TryFreezeForm(oForm, true);
+                            }
+                        });
+
+                    if (outcome == WriteCellOutcome.Written)
+                    {
+                        writtenSummary.Add(target.Item2);
+                    }
+                    else if (outcome == WriteCellOutcome.AlreadyUpToDate)
+                    {
+                        alreadySetSummary.Add(target.Item2);
+                    }
+                    else if (outcome == WriteCellOutcome.Failed && !string.IsNullOrEmpty(formUID))
+                    {
+                        // La colonne a peut-être été masquée/verrouillée dans Paramètres de formulaire
+                        _formColumnCache.Remove(formUID);
+                    }
+                }
+            }
+            finally
+            {
+                if (localFrozen)
+                {
+                    TryFreezeForm(oForm, false);
+                }
+            }
+
+            if (writtenSummary.Count > 0)
+            {
+                string successMsg = $"[{config.FormName}] Code analytique appliqué ligne {row} -> {string.Join(", ", writtenSummary)}";
                 Log(successMsg);
                 sboApplication.StatusBar.SetText(successMsg, BoMessageTime.bmt_Short, BoStatusBarMessageType.smt_Success);
+                return true;
+            }
+
+            if (alreadySetSummary.Count > 0)
+            {
+                if (emitStatusIfAlreadySet)
+                {
+                    string okMsg = $"[{config.FormName}] Code analytique déjà défini ligne {row} -> {string.Join(", ", alreadySetSummary)}";
+                    sboApplication.StatusBar.SetText(okMsg, BoMessageTime.bmt_Short, BoStatusBarMessageType.smt_Success);
+                }
                 return true;
             }
 
             return false;
         }
 
-        private static bool WriteValueToMatrixCell(SAPbouiCOM.Matrix oMatrix, string targetColUID, int row, List<string> candidateValues)
+        private static WriteCellOutcome WriteValueToMatrixCell(
+            SAPbouiCOM.Matrix oMatrix,
+            FormColumnLayout layout,
+            string targetColUID,
+            int row,
+            List<string> candidateValues,
+            System.Action beforeWrite)
         {
             if (candidateValues == null || candidateValues.Count == 0)
-                return false;
+                return WriteCellOutcome.Failed;
 
             object cellObj = null;
             try
             {
                 cellObj = oMatrix.GetCellSpecific(targetColUID, row);
                 if (cellObj == null)
-                    return false;
+                    return WriteCellOutcome.Failed;
 
                 // Cas 1 : Champ texte (EditText)
                 if (cellObj is SAPbouiCOM.EditText oEditCostCenter)
@@ -510,88 +1065,82 @@ namespace SAP_Analytix
                     foreach (string val in candidateValues)
                     {
                         if (string.Equals(currentValue, val, StringComparison.OrdinalIgnoreCase))
-                            return true;
+                            return WriteCellOutcome.AlreadyUpToDate;
                     }
+
+                    beforeWrite?.Invoke();
 
                     foreach (string val in candidateValues)
                     {
                         try
                         {
                             oEditCostCenter.Value = val;
-                            return true;
+                            return WriteCellOutcome.Written;
                         }
                         catch (Exception ex)
                         {
                             Log($"Tentative EditText col={targetColUID} val='{val}' échouée : {ex.Message}");
                         }
                     }
-                    return false;
+                    return WriteCellOutcome.Failed;
                 }
-                // Cas 2 : Liste déroulante (ComboBox) avec recherche insensible à la casse/espaces/accents dans ValidValues
+                // Cas 2 : Liste déroulante (ComboBox) avec cache ValidValues par colonne
                 else if (cellObj is SAPbouiCOM.ComboBox oComboCostCenter)
                 {
-                    string currentValue = oComboCostCenter.Selected?.Value != null ? oComboCostCenter.Selected.Value.Trim() : string.Empty;
-                    string currentDesc = oComboCostCenter.Selected?.Description != null ? oComboCostCenter.Selected.Description.Trim() : string.Empty;
+                    SAPbouiCOM.ValidValue selected = null;
+                    string currentValue = string.Empty;
+                    string currentDesc = string.Empty;
+                    try
+                    {
+                        selected = oComboCostCenter.Selected;
+                        currentValue = selected?.Value != null ? selected.Value.Trim() : string.Empty;
+                        currentDesc = selected?.Description != null ? selected.Description.Trim() : string.Empty;
+                    }
+                    finally
+                    {
+                        ReleaseCom(ref selected);
+                    }
+
                     foreach (string val in candidateValues)
                     {
                         string normVal = NormalizeForComparison(val);
                         if ((!string.IsNullOrEmpty(currentValue) && NormalizeForComparison(currentValue) == normVal) ||
                             (!string.IsNullOrEmpty(currentDesc) && NormalizeForComparison(currentDesc) == normVal))
                         {
-                            return true;
+                            return WriteCellOutcome.AlreadyUpToDate;
                         }
                     }
 
-                    // A. Recherche intelligente dans ValidValues (insensible à la casse, aux espaces et aux accents)
-                    SAPbouiCOM.ValidValues validValues = null;
-                    try
-                    {
-                        validValues = oComboCostCenter.ValidValues;
-                        if (validValues != null && validValues.Count > 0)
-                        {
-                            int count = validValues.Count;
-                            foreach (string candidate in candidateValues)
-                            {
-                                string normCandidate = NormalizeForComparison(candidate);
+                    beforeWrite?.Invoke();
 
-                                for (int i = 0; i < count; i++)
+                    // A. Recherche intelligente dans ValidValues (mise en cache par colonne)
+                    List<Tuple<string, string>> cachedValidValues = GetOrLoadComboValidValues(oComboCostCenter, layout, targetColUID);
+                    if (cachedValidValues != null && cachedValidValues.Count > 0)
+                    {
+                        foreach (string candidate in candidateValues)
+                        {
+                            string normCandidate = NormalizeForComparison(candidate);
+
+                            for (int i = 0; i < cachedValidValues.Count; i++)
+                            {
+                                string vCode = cachedValidValues[i].Item1;
+                                string vDesc = cachedValidValues[i].Item2;
+
+                                if ((!string.IsNullOrEmpty(vCode) && NormalizeForComparison(vCode) == normCandidate) ||
+                                    (!string.IsNullOrEmpty(vDesc) && NormalizeForComparison(vDesc) == normCandidate))
                                 {
-                                    SAPbouiCOM.ValidValue vv = null;
                                     try
                                     {
-                                        vv = validValues.Item(i);
-                                        string vCode = vv?.Value?.Trim() ?? string.Empty;
-                                        string vDesc = vv?.Description?.Trim() ?? string.Empty;
-
-                                        if ((!string.IsNullOrEmpty(vCode) && NormalizeForComparison(vCode) == normCandidate) ||
-                                            (!string.IsNullOrEmpty(vDesc) && NormalizeForComparison(vDesc) == normCandidate))
-                                        {
-                                            try
-                                            {
-                                                oComboCostCenter.Select(vCode, BoSearchKey.psk_ByValue);
-                                            }
-                                            catch
-                                            {
-                                                oComboCostCenter.Select(i, BoSearchKey.psk_Index);
-                                            }
-                                            return true;
-                                        }
+                                        oComboCostCenter.Select(vCode, BoSearchKey.psk_ByValue);
                                     }
-                                    finally
+                                    catch
                                     {
-                                        ReleaseCom(ref vv);
+                                        oComboCostCenter.Select(i, BoSearchKey.psk_Index);
                                     }
+                                    return WriteCellOutcome.Written;
                                 }
                             }
                         }
-                    }
-                    catch
-                    {
-                        // Fallback sur Select direct
-                    }
-                    finally
-                    {
-                        ReleaseCom(ref validValues);
                     }
 
                     // B. Sélection directe par valeur puis par description
@@ -600,14 +1149,14 @@ namespace SAP_Analytix
                         try
                         {
                             oComboCostCenter.Select(val, BoSearchKey.psk_ByValue);
-                            return true;
+                            return WriteCellOutcome.Written;
                         }
                         catch
                         {
                             try
                             {
                                 oComboCostCenter.Select(val, BoSearchKey.psk_ByDescription);
-                                return true;
+                                return WriteCellOutcome.Written;
                             }
                             catch
                             {
@@ -616,20 +1165,72 @@ namespace SAP_Analytix
                         }
                     }
 
-                    return false;
+                    return WriteCellOutcome.Failed;
                 }
 
-                return false;
+                return WriteCellOutcome.Failed;
             }
             catch (Exception ex)
             {
                 Log($"Erreur écriture cellule col={targetColUID}, row={row} : {ex.Message}");
-                return false;
+                return WriteCellOutcome.Failed;
             }
             finally
             {
                 ReleaseCom(ref cellObj);
             }
+        }
+
+        private static List<Tuple<string, string>> GetOrLoadComboValidValues(
+            SAPbouiCOM.ComboBox oCombo,
+            FormColumnLayout layout,
+            string colUID)
+        {
+            if (layout != null && layout.ComboValidValuesCache.TryGetValue(colUID, out List<Tuple<string, string>> cached))
+            {
+                return cached;
+            }
+
+            var list = new List<Tuple<string, string>>();
+            SAPbouiCOM.ValidValues validValues = null;
+            try
+            {
+                validValues = oCombo.ValidValues;
+                if (validValues != null && validValues.Count > 0)
+                {
+                    int count = validValues.Count;
+                    for (int i = 0; i < count; i++)
+                    {
+                        SAPbouiCOM.ValidValue vv = null;
+                        try
+                        {
+                            vv = validValues.Item(i);
+                            string vCode = vv?.Value?.Trim() ?? string.Empty;
+                            string vDesc = vv?.Description?.Trim() ?? string.Empty;
+                            list.Add(Tuple.Create(vCode, vDesc));
+                        }
+                        finally
+                        {
+                            ReleaseCom(ref vv);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Ignorer si ValidValues inaccessible
+            }
+            finally
+            {
+                ReleaseCom(ref validValues);
+            }
+
+            if (layout != null)
+            {
+                layout.ComboValidValuesCache[colUID] = list;
+            }
+
+            return list;
         }
 
         /// <summary>
@@ -667,19 +1268,200 @@ namespace SAP_Analytix
             return sb.ToString().Normalize(NormalizationForm.FormC);
         }
 
+        private static FormColumnLayout GetOrCreateFormLayout(string formUID)
+        {
+            if (string.IsNullOrEmpty(formUID))
+                return null;
+
+            if (!_formColumnCache.TryGetValue(formUID, out FormColumnLayout layout))
+            {
+                layout = new FormColumnLayout();
+                _formColumnCache[formUID] = layout;
+            }
+            return layout;
+        }
+
+        private static string FindColumnForDimensionCached(SAPbouiCOM.Matrix oMatrix, FormColumnLayout layout, int dimCode)
+        {
+            if (layout != null && layout.DimensionColumns.TryGetValue(dimCode, out string cachedCol))
+            {
+                return cachedCol;
+            }
+
+            string found = FindColumnForDimensionInternal(oMatrix, layout, dimCode);
+            if (layout != null)
+            {
+                layout.DimensionColumns[dimCode] = found;
+            }
+            return found;
+        }
+
+        private static string FindCustomUdfColumnUIDCached(SAPbouiCOM.Matrix oMatrix, FormColumnLayout layout, string preferredCol)
+        {
+            if (layout != null && layout.CustomUdfChecked)
+            {
+                return layout.CustomUdfColumn;
+            }
+
+            string found = FindCustomUdfColumnUIDInternal(oMatrix, layout, preferredCol);
+            if (layout != null)
+            {
+                layout.CustomUdfChecked = true;
+                layout.CustomUdfColumn = found;
+            }
+            return found;
+        }
+
+        private static string FindTargetColumnUIDCached(SAPbouiCOM.Matrix oMatrix, FormColumnLayout layout, string preferredCol)
+        {
+            string udfCol = FindCustomUdfColumnUIDCached(oMatrix, layout, preferredCol);
+            if (!string.IsNullOrEmpty(udfCol))
+                return udfCol;
+
+            for (int dim = 1; dim <= 5; dim++)
+            {
+                string dimCol = FindColumnForDimensionCached(oMatrix, layout, dim);
+                if (!string.IsNullOrEmpty(dimCol))
+                    return dimCol;
+            }
+
+            return string.Empty;
+        }
+
+        private static bool ColumnExistsInMatrixCached(SAPbouiCOM.Matrix oMatrix, FormColumnLayout layout, string colUID)
+        {
+            if (string.IsNullOrEmpty(colUID))
+                return false;
+
+            if (layout != null && layout.CheckedMatrixColumns.TryGetValue(colUID, out bool cachedExists))
+            {
+                return cachedExists;
+            }
+
+            bool exists = ColumnExistsInMatrix(oMatrix, colUID);
+            if (layout != null)
+            {
+                layout.CheckedMatrixColumns[colUID] = exists;
+            }
+            return exists;
+        }
+
+        /// <summary>
+        /// Scanne une seule fois toutes les colonnes visibles/éditables de la matrice pour remplir le cache
+        /// (axes 1..5 et UDF analytique) au lieu de refaire un scan complet à chaque ligne.
+        /// </summary>
+        private static void PopulateLayoutFromSingleMatrixScan(SAPbouiCOM.Columns oCols, FormColumnLayout layout)
+        {
+            if (layout != null && layout.FullScanCompleted)
+                return;
+
+            int count = oCols.Count;
+            for (int i = 0; i < count; i++)
+            {
+                SAPbouiCOM.Column col = null;
+                SAPbouiCOM.DataBind db = null;
+                try
+                {
+                    col = oCols.Item(i);
+                    // Vérifier Visible EN PREMIER coupe immédiatement ~80 % des colonnes cachées de SAP B1
+                    if (col == null || !col.Visible || !col.Editable)
+                        continue;
+
+                    string uid = col.UniqueID ?? string.Empty;
+                    if (string.IsNullOrEmpty(uid))
+                        continue;
+
+                    if (layout != null)
+                    {
+                        layout.CheckedMatrixColumns[uid] = true;
+                    }
+
+                    // Détection UDF analytique
+                    if (layout != null && string.IsNullOrEmpty(layout.CustomUdfColumn) &&
+                        uid.StartsWith("U_", StringComparison.OrdinalIgnoreCase) &&
+                        (uid.IndexOf("Analyt", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                         uid.IndexOf("Cout", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                         uid.IndexOf("Cost", StringComparison.OrdinalIgnoreCase) >= 0))
+                    {
+                        layout.CustomUdfColumn = uid;
+                    }
+
+                    // Détection directe par UID = OcrCode / OcrCode2..5
+                    int dimFromUid = ParseDimensionFromAlias(uid);
+                    if (dimFromUid >= 1 && dimFromUid <= 5 && layout != null && !layout.DimensionColumns.ContainsKey(dimFromUid))
+                    {
+                        layout.DimensionColumns[dimFromUid] = uid;
+                        continue;
+                    }
+
+                    // Détection par DataBind.Alias (OcrCode..OcrCode5)
+                    try
+                    {
+                        db = col.DataBind;
+                        string alias = db?.Alias ?? string.Empty;
+                        int dimFromAlias = ParseDimensionFromAlias(alias);
+                        if (dimFromAlias >= 1 && dimFromAlias <= 5 && layout != null && !layout.DimensionColumns.ContainsKey(dimFromAlias))
+                        {
+                            layout.DimensionColumns[dimFromAlias] = uid;
+                        }
+                    }
+                    catch
+                    {
+                        // Ignorer si DataBind non accessible
+                    }
+                }
+                catch
+                {
+                    // Ignorer
+                }
+                finally
+                {
+                    ReleaseCom(ref db);
+                    ReleaseCom(ref col);
+                }
+            }
+
+            if (layout != null)
+            {
+                layout.FullScanCompleted = true;
+                layout.CustomUdfChecked = true;
+            }
+        }
+
+        private static int ParseDimensionFromAlias(string alias)
+        {
+            if (string.IsNullOrEmpty(alias))
+                return 0;
+            if (string.Equals(alias, "OcrCode", StringComparison.OrdinalIgnoreCase))
+                return 1;
+            if (string.Equals(alias, "OcrCode2", StringComparison.OrdinalIgnoreCase))
+                return 2;
+            if (string.Equals(alias, "OcrCode3", StringComparison.OrdinalIgnoreCase))
+                return 3;
+            if (string.Equals(alias, "OcrCode4", StringComparison.OrdinalIgnoreCase))
+                return 4;
+            if (string.Equals(alias, "OcrCode5", StringComparison.OrdinalIgnoreCase))
+                return 5;
+            return 0;
+        }
+
         /// <summary>
         /// Trouve la colonne de la matrice correspondant exactement à l'axe analytique SAP (1 à 5)
         /// via son DataBind.Alias (OcrCode, OcrCode2..5) ou son UID standard (2004..2008 / 110000109..110000113 / 10001066..10001072)
         /// </summary>
         public static string FindColumnForDimension(SAPbouiCOM.Matrix oMatrix, int dimCode)
         {
+            return FindColumnForDimensionInternal(oMatrix, null, dimCode);
+        }
+
+        private static string FindColumnForDimensionInternal(SAPbouiCOM.Matrix oMatrix, FormColumnLayout layout, int dimCode)
+        {
             SAPbouiCOM.Columns oCols = null;
             try
             {
                 oCols = oMatrix.Columns;
-                string expectedAlias = dimCode <= 1 ? "OcrCode" : $"OcrCode{dimCode}";
 
-                // 1. Tester les UIDs candidats connus pour cette dimension
+                // 1. Tester d'abord les UIDs candidats connus pour cette dimension (très rapide, évite le scan complet)
                 if (DimensionColumnCandidates.TryGetValue(dimCode, out string[] candidates))
                 {
                     foreach (string colUID in candidates)
@@ -689,47 +1471,19 @@ namespace SAP_Analytix
                     }
                 }
 
-                // 2. Parcourir les colonnes de la matrice pour vérifier DataBind.Alias == OcrCode / OcrCode2..5
-                // ou un UDF spécifique à cet axe (ex: U_Analytique3, U_Axe3)
-                int count = oCols.Count;
-                for (int i = 0; i < count; i++)
+                // 2. Fallback : un seul scan de la matrice (mémorisé dans layout pour toute la vie du formulaire)
+                if (layout != null)
                 {
-                    SAPbouiCOM.Column col = null;
-                    SAPbouiCOM.DataBind db = null;
-                    try
-                    {
-                        col = oCols.Item(i);
-                        if (col == null || !col.Visible || !col.Editable)
-                            continue;
-
-                        string uid = col.UniqueID ?? string.Empty;
-                        if (string.Equals(uid, expectedAlias, StringComparison.OrdinalIgnoreCase))
-                            return uid;
-
-                        try
-                        {
-                            db = col.DataBind;
-                            string alias = db?.Alias ?? string.Empty;
-                            if (string.Equals(alias, expectedAlias, StringComparison.OrdinalIgnoreCase))
-                                return uid;
-                        }
-                        catch
-                        {
-                            // Ignorer si DataBind non accessible
-                        }
-                    }
-                    catch
-                    {
-                        // Ignorer
-                    }
-                    finally
-                    {
-                        ReleaseCom(ref db);
-                        ReleaseCom(ref col);
-                    }
+                    PopulateLayoutFromSingleMatrixScan(oCols, layout);
+                    if (layout.DimensionColumns.TryGetValue(dimCode, out string scannedCol))
+                        return scannedCol;
+                    return string.Empty;
                 }
 
-                return string.Empty;
+                // Appel direct hors cache
+                var tempLayout = new FormColumnLayout();
+                PopulateLayoutFromSingleMatrixScan(oCols, tempLayout);
+                return tempLayout.DimensionColumns.TryGetValue(dimCode, out string colFound) ? colFound : string.Empty;
             }
             finally
             {
@@ -738,6 +1492,11 @@ namespace SAP_Analytix
         }
 
         public static string FindCustomUdfColumnUID(SAPbouiCOM.Matrix oMatrix, string preferredCol)
+        {
+            return FindCustomUdfColumnUIDInternal(oMatrix, null, preferredCol);
+        }
+
+        private static string FindCustomUdfColumnUIDInternal(SAPbouiCOM.Matrix oMatrix, FormColumnLayout layout, string preferredCol)
         {
             SAPbouiCOM.Columns oCols = null;
             try
@@ -749,38 +1508,23 @@ namespace SAP_Analytix
 
                 foreach (string candidate in CandidateCustomUdfCols)
                 {
+                    if (string.Equals(candidate, preferredCol, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
                     if (ColumnExistsAndEditable(oCols, candidate))
                         return candidate;
                 }
 
-                int count = oCols.Count;
-                for (int i = 0; i < count; i++)
+                // Si aucun UDF candidat direct trouvé, un seul scan mémorisé dans le layout du formulaire
+                if (layout != null)
                 {
-                    SAPbouiCOM.Column col = null;
-                    try
-                    {
-                        col = oCols.Item(i);
-                        string uid = col?.UniqueID ?? string.Empty;
-                        if (uid.StartsWith("U_", StringComparison.OrdinalIgnoreCase) &&
-                            (uid.IndexOf("Analyt", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                             uid.IndexOf("Cout", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                             uid.IndexOf("Cost", StringComparison.OrdinalIgnoreCase) >= 0) &&
-                            col.Visible && col.Editable)
-                        {
-                            return uid;
-                        }
-                    }
-                    catch
-                    {
-                        // Ignorer
-                    }
-                    finally
-                    {
-                        ReleaseCom(ref col);
-                    }
+                    PopulateLayoutFromSingleMatrixScan(oCols, layout);
+                    return layout.CustomUdfColumn ?? string.Empty;
                 }
 
-                return string.Empty;
+                var tempLayout = new FormColumnLayout();
+                PopulateLayoutFromSingleMatrixScan(oCols, tempLayout);
+                return tempLayout.CustomUdfColumn ?? string.Empty;
             }
             finally
             {
@@ -843,17 +1587,224 @@ namespace SAP_Analytix
         }
 
         /// <summary>
+        /// Découvre une seule fois les colonnes UDF analytiques existantes sur OITM via la table système CUFD.
+        /// Permet d'exécuter un SELECT ciblé (1 à 2 colonnes) au lieu d'un SELECT * sur ~300 colonnes.
+        /// </summary>
+        private static void EnsureOitmSchemaLoaded()
+        {
+            if (_oitmSchemaInitialized || oCompany == null || !oCompany.Connected)
+                return;
+
+            _oitmSchemaInitialized = true;
+
+            Recordset oRec = null;
+            SAPbobsCOM.Fields fields = null;
+            try
+            {
+                oRec = (Recordset)oCompany.GetBusinessObject(BoObjectTypes.BoRecordset);
+                oRec.DoQuery("SELECT \"AliasID\" FROM \"CUFD\" WHERE \"TableID\" = 'OITM'");
+
+                var discovered = new List<string>();
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                while (!oRec.EoF)
+                {
+                    fields = oRec.Fields;
+                    string aliasId = ReadFieldString(fields, "AliasID");
+                    ReleaseCom(ref fields);
+
+                    if (!string.IsNullOrEmpty(aliasId))
+                    {
+                        string fullName = aliasId.StartsWith("U_", StringComparison.OrdinalIgnoreCase)
+                            ? aliasId
+                            : "U_" + aliasId;
+
+                        if (IsAnalyticalUdfFieldName(fullName) && seen.Add(fullName))
+                        {
+                            discovered.Add(fullName);
+                        }
+                    }
+
+                    oRec.MoveNext();
+                }
+
+                if (discovered.Count > 0)
+                {
+                    // Placer U_Analytique en premier s'il existe
+                    discovered.Sort((a, b) =>
+                    {
+                        bool aMain = string.Equals(a, "U_Analytique", StringComparison.OrdinalIgnoreCase);
+                        bool bMain = string.Equals(b, "U_Analytique", StringComparison.OrdinalIgnoreCase);
+                        if (aMain && !bMain) return -1;
+                        if (!aMain && bMain) return 1;
+                        return string.Compare(a, b, StringComparison.OrdinalIgnoreCase);
+                    });
+
+                    _oitmAnalyticalColumns = discovered;
+                    Log($"Schéma OITM découvert via CUFD ({discovered.Count} colonne(s)) : {string.Join(", ", discovered)}");
+                }
+            }
+            catch
+            {
+                // En cas d'indisponibilité de CUFD (ex: mock), on basculera proprement sur le fallback SELECT *
+                _oitmAnalyticalColumns = null;
+            }
+            finally
+            {
+                ReleaseCom(ref fields);
+                ReleaseCom(ref oRec);
+            }
+        }
+
+        /// <summary>
+        /// Précharge en mémoire les tables OOCR (Règles de répartition) et OPRC (Centres de coûts)
+        /// afin que la résolution des codes/libellés/axes s'effectue en O(1) sans aucune requête SQL.
+        /// </summary>
+        private static void EnsureCostCenterCacheLoaded(bool forceRefresh = false)
+        {
+            if (oCompany == null || !oCompany.Connected)
+                return;
+
+            if (!forceRefresh && _costCenterCacheLoaded && (DateTime.UtcNow - _costCenterCacheLoadedAtUtc) < CostCenterCacheTtl)
+                return;
+
+            Recordset oRec = null;
+            SAPbobsCOM.Fields fields = null;
+            bool loadedAnyTable = false;
+
+            try
+            {
+                var freshMap = new Dictionary<string, CostCenterEntry>(StringComparer.OrdinalIgnoreCase);
+
+                void RegisterEntry(string code, string name, int dim)
+                {
+                    if (string.IsNullOrEmpty(code) && string.IsNullOrEmpty(name))
+                        return;
+
+                    var entry = new CostCenterEntry
+                    {
+                        Code = !string.IsNullOrEmpty(code) ? code : name,
+                        Name = name ?? string.Empty,
+                        DimCode = dim
+                    };
+
+                    void AddKey(string rawKey)
+                    {
+                        if (string.IsNullOrWhiteSpace(rawKey))
+                            return;
+                        string normKey = NormalizeForComparison(rawKey);
+                        if (!string.IsNullOrEmpty(normKey) && !freshMap.ContainsKey(normKey))
+                        {
+                            freshMap[normKey] = entry;
+                        }
+                    }
+
+                    AddKey(entry.Code);
+                    AddKey(entry.Name);
+                }
+
+                oRec = (Recordset)oCompany.GetBusinessObject(BoObjectTypes.BoRecordset);
+
+                // 1. Charger OOCR (Règles de répartition)
+                bool oocrQuerySucceeded = false;
+                try
+                {
+                    oRec.DoQuery("SELECT \"OcrCode\", \"OcrName\", \"DimCode\" FROM \"OOCR\"");
+                    oocrQuerySucceeded = true;
+                    while (!oRec.EoF)
+                    {
+                        loadedAnyTable = true;
+                        fields = oRec.Fields;
+                        string code = ReadFieldString(fields, "OcrCode");
+                        string name = ReadFieldString(fields, "OcrName");
+                        string dimStr = ReadFieldString(fields, "DimCode");
+                        ReleaseCom(ref fields);
+
+                        int dim = 0;
+                        if (int.TryParse(dimStr, out int parsedDim) && parsedDim >= 1 && parsedDim <= 5)
+                            dim = parsedDim;
+
+                        RegisterEntry(code, name, dim);
+                        oRec.MoveNext();
+                    }
+                }
+                catch
+                {
+                    // Ignorer si OOCR inaccessible
+                }
+
+                // 2. Charger OPRC (Centres de coûts)
+                bool oprcQuerySucceeded = false;
+                try
+                {
+                    oRec.DoQuery("SELECT \"PrcCode\", \"PrcName\", \"DimCode\" FROM \"OPRC\"");
+                    oprcQuerySucceeded = true;
+                    while (!oRec.EoF)
+                    {
+                        loadedAnyTable = true;
+                        fields = oRec.Fields;
+                        string code = ReadFieldString(fields, "PrcCode");
+                        string name = ReadFieldString(fields, "PrcName");
+                        string dimStr = ReadFieldString(fields, "DimCode");
+                        ReleaseCom(ref fields);
+
+                        int dim = 0;
+                        if (int.TryParse(dimStr, out int parsedDim) && parsedDim >= 1 && parsedDim <= 5)
+                            dim = parsedDim;
+
+                        RegisterEntry(code, name, dim);
+                        oRec.MoveNext();
+                    }
+                }
+                catch
+                {
+                    // Ignorer si OPRC inaccessible
+                }
+
+                if (loadedAnyTable || (oocrQuerySucceeded && oprcQuerySucceeded))
+                {
+                    _costCenterByKey.Clear();
+                    foreach (KeyValuePair<string, CostCenterEntry> kvp in freshMap)
+                    {
+                        _costCenterByKey[kvp.Key] = kvp.Value;
+                    }
+                    _costCenterCacheLoaded = true;
+                    _costCenterCacheLoadedAtUtc = DateTime.UtcNow;
+                }
+            }
+            catch
+            {
+                // Fallback sur requête unitaire dans ResolveCostCenterInSap
+            }
+            finally
+            {
+                ReleaseCom(ref fields);
+                ReleaseCom(ref oRec);
+            }
+        }
+
+        /// <summary>
         /// Récupère toutes les données analytiques d'un article (OITM) :
-        /// - Les 5 axes analytiques standard (OcrCode, OcrCode2, OcrCode3, OcrCode4, OcrCode5)
-        /// - Les champs UDF personnalisés (U_Analytique, U_DirComm, U_Maintenance, U_Support, etc.)
-        /// - Et résout automatiquement le code officiel, le libellé et l'axe (DimCode 1 à 5) via OOCR et OPRC !
+        /// - Lecture rapide via cache mémoire (TTL 30 s)
+        /// - Requête SQL ciblée sur les seules colonnes analytiques découvertes via CUFD (zéro SELECT * en production)
+        /// - Résolution instantanée en mémoire via le cache OOCR/OPRC
         /// </summary>
         public static ItemAnalyticalData GetAnalyticalDataFromItem(string itemCode)
         {
-            ItemAnalyticalData result = new ItemAnalyticalData();
-
             if (oCompany == null || !oCompany.Connected || string.IsNullOrEmpty(itemCode))
-                return result;
+                return new ItemAnalyticalData();
+
+            string trimmedCode = itemCode.Trim();
+            if (_itemAnalyticalCache.TryGetValue(trimmedCode, out CachedItemEntry cachedEntry) &&
+                (DateTime.UtcNow - cachedEntry.CachedAtUtc) < ItemCacheTtl)
+            {
+                return cachedEntry.Data;
+            }
+
+            EnsureOitmSchemaLoaded();
+            EnsureCostCenterCacheLoaded();
+
+            ItemAnalyticalData result = new ItemAnalyticalData();
 
             Recordset oRec = null;
             SAPbobsCOM.Fields fields = null;
@@ -861,79 +1812,142 @@ namespace SAP_Analytix
             try
             {
                 oRec = (Recordset)oCompany.GetBusinessObject(BoObjectTypes.BoRecordset);
+                string safeItemCode = trimmedCode.Replace("'", "''");
 
-                string safeItemCode = itemCode.Replace("'", "''");
-                string query = $"SELECT * FROM \"OITM\" WHERE \"ItemCode\" = '{safeItemCode}'";
-
-                oRec.DoQuery(query);
-
-                if (!oRec.EoF)
+                bool queriedTargeted = false;
+                if (_oitmAnalyticalColumns != null && _oitmAnalyticalColumns.Count > 0)
                 {
-                    fields = oRec.Fields;
-
-                    // 1. Lire les 5 axes analytiques standard sur la fiche article (OcrCode, OcrCode2, OcrCode3, OcrCode4, OcrCode5)
-                    for (int dim = 1; dim <= 5; dim++)
+                    try
                     {
-                        string ocrFieldName = dim == 1 ? "OcrCode" : $"OcrCode{dim}";
-                        string val = ReadFieldString(fields, ocrFieldName);
-                        if (!string.IsNullOrEmpty(val))
+                        var colSql = new StringBuilder();
+                        for (int i = 0; i < _oitmAnalyticalColumns.Count; i++)
                         {
-                            ResolveCostCenterInSap(val, out string resolvedCode, out string resolvedName, out _);
-                            string effectiveCode = !string.IsNullOrEmpty(resolvedCode) ? resolvedCode : val;
-                            result.DimensionValues[dim] = effectiveCode;
-                            RecordValueAliases(result, effectiveCode, val, resolvedCode, resolvedName);
+                            if (i > 0) colSql.Append(", ");
+                            colSql.Append('"').Append(_oitmAnalyticalColumns[i].Replace("\"", "\"\"")).Append('"');
                         }
-                    }
 
-                    // 2. Lire les champs UDF explicites (U_Analytique, U_DocAnalytique, U_CodeAnalytique, U_CentreCout)
-                    string[] udfCandidates = new[] { "U_Analytique", "U_DocAnalytique", "U_CodeAnalytique", "U_CentreCout" };
-                    foreach (string udfName in udfCandidates)
-                    {
-                        string val = ReadFieldString(fields, udfName);
-                        if (!string.IsNullOrEmpty(val))
+                        string targetedQuery = $"SELECT {colSql} FROM \"OITM\" WHERE \"ItemCode\" = '{safeItemCode}'";
+                        oRec.DoQuery(targetedQuery);
+                        queriedTargeted = true;
+
+                        if (!oRec.EoF)
                         {
-                            result.AllUdfValues[udfName] = val;
-                            RegisterUdfAnalyticalValue(result, val);
-                        }
-                    }
-
-                    // 3. Parcourir tous les autres champs UDF (U_*) de OITM liés à l'analytique
-                    // (ex: U_Analytique1..5, U_Axe1..5, U_DirComm, U_Direction, U_Maintenance, U_Support)
-                    int fieldCount = fields.Count;
-                    for (int i = 0; i < fieldCount; i++)
-                    {
-                        SAPbobsCOM.Field f = null;
-                        try
-                        {
-                            f = fields.Item(i);
-                            string name = f?.Name ?? string.Empty;
-                            if (!name.StartsWith("U_", StringComparison.OrdinalIgnoreCase))
-                                continue;
-
-                            if (IsAnalyticalUdfFieldName(name))
+                            fields = oRec.Fields;
+                            foreach (string colName in _oitmAnalyticalColumns)
                             {
+                                string val = ReadFieldString(fields, colName);
+                                if (!string.IsNullOrEmpty(val))
+                                {
+                                    result.AllUdfValues[colName] = val;
+                                    RegisterUdfAnalyticalValue(result, val);
+                                }
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // Si la requête ciblée échoue, on bascule sur le fallback complet
+                        queriedTargeted = false;
+                        _oitmAnalyticalColumns = null;
+                        ReleaseCom(ref fields);
+                    }
+                }
+
+                if (!queriedTargeted)
+                {
+                    string query = $"SELECT * FROM \"OITM\" WHERE \"ItemCode\" = '{safeItemCode}'";
+                    oRec.DoQuery(query);
+
+                    if (!oRec.EoF)
+                    {
+                        fields = oRec.Fields;
+
+                        // Lecture en une seule passe sur les champs réellement retournés (évite les exceptions COM sur champs absents)
+                        var fieldValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                        int fieldCount = fields.Count;
+                        for (int i = 0; i < fieldCount; i++)
+                        {
+                            SAPbobsCOM.Field f = null;
+                            try
+                            {
+                                f = fields.Item(i);
+                                string name = f?.Name ?? string.Empty;
+                                if (string.IsNullOrEmpty(name))
+                                    continue;
+
+                                bool isDimField = ParseDimensionFromAlias(name) > 0;
+                                bool isUdfField = name.StartsWith("U_", StringComparison.OrdinalIgnoreCase) && IsAnalyticalUdfFieldName(name);
+                                if (!isDimField && !isUdfField)
+                                    continue;
+
                                 object raw = f.Value;
                                 if (raw != null && !(raw is DBNull))
                                 {
                                     string strVal = raw.ToString().Trim();
-                                    if (!string.IsNullOrEmpty(strVal) && !result.AllUdfValues.ContainsKey(name))
+                                    if (!string.IsNullOrEmpty(strVal))
                                     {
-                                        result.AllUdfValues[name] = strVal;
-                                        RegisterUdfAnalyticalValue(result, strVal);
+                                        fieldValues[name] = strVal;
                                     }
                                 }
                             }
+                            catch
+                            {
+                                // Ignorer
+                            }
+                            finally
+                            {
+                                ReleaseCom(ref f);
+                            }
                         }
-                        catch
+
+                        // 1. Axes analytiques standard (OcrCode..OcrCode5) si présents
+                        for (int dim = 1; dim <= 5; dim++)
                         {
-                            // Ignorer
+                            string ocrFieldName = dim == 1 ? "OcrCode" : $"OcrCode{dim}";
+                            if (fieldValues.TryGetValue(ocrFieldName, out string val))
+                            {
+                                ResolveCostCenterInSap(val, out string resolvedCode, out string resolvedName, out _);
+                                string effectiveCode = !string.IsNullOrEmpty(resolvedCode) ? resolvedCode : val;
+                                result.DimensionValues[dim] = effectiveCode;
+                                RecordValueAliases(result, effectiveCode, val, resolvedCode, resolvedName);
+                            }
                         }
-                        finally
+
+                        // 2. UDF prioritaires d'abord
+                        string[] udfCandidates = new[] { "U_Analytique", "U_DocAnalytique", "U_CodeAnalytique", "U_CentreCout" };
+                        foreach (string udfName in udfCandidates)
                         {
-                            ReleaseCom(ref f);
+                            if (fieldValues.TryGetValue(udfName, out string val))
+                            {
+                                result.AllUdfValues[udfName] = val;
+                                RegisterUdfAnalyticalValue(result, val);
+                            }
+                        }
+
+                        // 3. Autres UDF analytiques découverts
+                        foreach (KeyValuePair<string, string> kvp in fieldValues)
+                        {
+                            if (!kvp.Key.StartsWith("U_", StringComparison.OrdinalIgnoreCase))
+                                continue;
+                            if (!result.AllUdfValues.ContainsKey(kvp.Key))
+                            {
+                                result.AllUdfValues[kvp.Key] = kvp.Value;
+                                RegisterUdfAnalyticalValue(result, kvp.Value);
+                            }
                         }
                     }
                 }
+
+                // Mise en cache bornée en mémoire
+                if (_itemAnalyticalCache.Count >= MaxItemCacheEntries)
+                {
+                    _itemAnalyticalCache.Clear();
+                }
+                _itemAnalyticalCache[trimmedCode] = new CachedItemEntry
+                {
+                    Data = result,
+                    CachedAtUtc = DateTime.UtcNow
+                };
             }
             catch (Exception ex)
             {
@@ -1004,8 +2018,8 @@ namespace SAP_Analytix
         }
 
         /// <summary>
-        /// Interroge les tables SAP OOCR (Règles de répartition) et OPRC (Centres de coûts) par Code OU par Nom
-        /// pour résoudre le code officiel (OcrCode), le libellé (OcrName) et le numéro d'axe (DimCode 1 à 5).
+        /// Résout le code officiel (OcrCode), le libellé (OcrName) et le numéro d'axe (DimCode 1 à 5)
+        /// depuis le cache mémoire OOCR/OPRC (O(1), 0 requête SQL), avec fallback SQL unitaire si besoin.
         /// </summary>
         public static int ResolveCostCenterInSap(string codeOrName, out string resolvedCode, out string resolvedName, out int resolvedDim)
         {
@@ -1016,6 +2030,24 @@ namespace SAP_Analytix
             if (oCompany == null || !oCompany.Connected || string.IsNullOrEmpty(codeOrName))
                 return 0;
 
+            EnsureCostCenterCacheLoaded();
+
+            string normKey = NormalizeForComparison(codeOrName);
+            if (_costCenterCacheLoaded && !string.IsNullOrEmpty(normKey))
+            {
+                if (_costCenterByKey.TryGetValue(normKey, out CostCenterEntry cached))
+                {
+                    resolvedCode = cached.Code;
+                    resolvedName = cached.Name;
+                    resolvedDim = cached.DimCode;
+                    return resolvedDim;
+                }
+
+                // Déjà préchargé en entier : inutile d'exécuter 2 requêtes SQL supplémentaires si le cache est récent
+                return 0;
+            }
+
+            // Fallback unitaire (si le préchargement global n'a pas pu tourner, ex. certains mocks)
             Recordset oRec = null;
             SAPbobsCOM.Fields fields = null;
 
@@ -1130,6 +2162,16 @@ namespace SAP_Analytix
         {
             try
             {
+                if (_verificationTimer != null)
+                {
+                    _verificationTimer.Stop();
+                    _verificationTimer.Dispose();
+                    _verificationTimer = null;
+                }
+
+                FlushLogQueue();
+                ResetCaches();
+
                 if (oCompany != null)
                 {
                     if (oCompany.Connected)

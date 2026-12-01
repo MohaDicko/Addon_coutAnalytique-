@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Reflection;
 using System.Runtime.Remoting.Messaging;
 using System.Runtime.Remoting.Proxies;
 using SAPbobsCOM;
@@ -10,7 +9,7 @@ namespace SAP_Analytix
 {
     /// <summary>
     /// Suite d'auto-tests simulant les objets COM de SAP Business One (UI API & DI API)
-    /// pour vérifier hors-ligne tous les scénarios métier de SAP_Analytix (incluant les 5 axes analytiques).
+    /// pour vérifier hors-ligne tous les scénarios métier et optimisations de SAP_Analytix.
     /// </summary>
     public static class SelfTestRunner
     {
@@ -52,6 +51,16 @@ namespace SAP_Analytix
             }
         }
 
+        private class MockTelemetry
+        {
+            public readonly List<string> ExecutedQueries = new List<string>();
+            public int ColumnsPropertyAccessCount;
+            public int FreezeTrueCount;
+            public int FreezeFalseCount;
+            public int CellWriteCount;
+            public readonly Dictionary<int, string> WrittenByRow = new Dictionary<int, string>();
+        }
+
         public static int RunAllTests()
         {
             var sb = new System.Text.StringBuilder();
@@ -62,7 +71,7 @@ namespace SAP_Analytix
             }
 
             LogLine("============================================================");
-            LogLine("  EXECUTION DES TESTS AUTOMATISES SAP_ANALYTIX (5 AXES)     ");
+            LogLine("  EXECUTION DES TESTS AUTOMATISES SAP_ANALYTIX (OPTIMISE)   ");
             LogLine("============================================================");
 
             int passed = 0;
@@ -153,21 +162,26 @@ namespace SAP_Analytix
                 };
 
                 SetupMockEnvironment(
-                    itemDbValues: new Dictionary<string, string> { { "U_Analytique", "Direction commerciale" } },
+                    itemsByCode: new Dictionary<string, Dictionary<string, string>>
+                    {
+                        { "ART-COMBO-DIR", new Dictionary<string, string> { { "U_Analytique", "Direction commerciale" } } }
+                    },
                     oocrEntries: null,
+                    cufdAliases: new List<string> { "Analytique" },
                     matrixColName: "U_DocAnalytique",
                     matrixColAlias: "U_DocAnalytique",
                     itemCellValue: "ART-COMBO-DIR",
                     useComboBox: true,
                     comboValidValues: validValues,
                     onStatusText: (txt, t) => { lastStatusText = txt; lastMsgType = t; },
-                    out var getWrittenValue);
+                    out MockTelemetry telemetry);
 
-                ItemEvent evt = CreateMockItemEvent("139", "38", "1", 1, BoEventTypes.et_VALIDATE, itemChanged: true, cflItemCode: null);
+                ItemEvent evt = CreateMockItemEvent("139", "38", "1", 1, BoEventTypes.et_VALIDATE, itemChanged: true, cflItemCodes: null);
                 Program.SBO_Application_ItemEvent("F_COMBO_VV", ref evt, out bool bubble);
 
                 return bubble &&
-                       getWrittenValue() == "CC_DIR_COM" &&
+                       telemetry.WrittenByRow.TryGetValue(1, out string val) &&
+                       val == "CC_DIR_COM" &&
                        lastMsgType == BoStatusBarMessageType.smt_Success;
             });
 
@@ -178,23 +192,279 @@ namespace SAP_Analytix
                 BoStatusBarMessageType lastMsgType = BoStatusBarMessageType.smt_None;
 
                 SetupMockEnvironment(
-                    itemDbValues: new Dictionary<string, string> { { "U_Analytique", "" } },
+                    itemsByCode: new Dictionary<string, Dictionary<string, string>>
+                    {
+                        { "ART-VIDE", new Dictionary<string, string> { { "U_Analytique", "" } } }
+                    },
                     oocrEntries: null,
+                    cufdAliases: new List<string> { "Analytique" },
                     matrixColName: "U_DocAnalytique",
                     matrixColAlias: "U_DocAnalytique",
                     itemCellValue: "ART-VIDE",
                     useComboBox: false,
                     comboValidValues: null,
                     onStatusText: (txt, t) => { lastStatusText = txt; lastMsgType = t; },
-                    out var getWrittenValue);
+                    out MockTelemetry telemetry);
 
-                ItemEvent evt = CreateMockItemEvent("139", "38", "1", 1, BoEventTypes.et_VALIDATE, itemChanged: true, cflItemCode: null);
+                ItemEvent evt = CreateMockItemEvent("139", "38", "1", 1, BoEventTypes.et_VALIDATE, itemChanged: true, cflItemCodes: null);
                 Program.SBO_Application_ItemEvent("F_1", ref evt, out bool bubble);
 
                 return bubble &&
-                       string.IsNullOrEmpty(getWrittenValue()) &&
+                       telemetry.CellWriteCount == 0 &&
                        lastMsgType == BoStatusBarMessageType.smt_Warning &&
                        lastStatusText.Contains("ART-VIDE");
+            });
+
+            // =====================================================================
+            // NOUVEAUX TESTS DE PERFORMANCE, CACHE & MULTI-SELECTION (FIX BIOLAB)
+            // =====================================================================
+
+            // Test 9 : et_LOST_FOCUS ignoré (zéro requête SQL, zéro scan matrice, zéro freeze en navigation)
+            AssertTest("Perf : et_LOST_FOCUS ignoré (0 requête SQL, 0 scan COM matrice)", () =>
+            {
+                SetupMockEnvironment(
+                    itemsByCode: new Dictionary<string, Dictionary<string, string>>
+                    {
+                        { "ART-001", new Dictionary<string, string> { { "U_Analytique", "CC-VENTES" } } }
+                    },
+                    oocrEntries: new List<Tuple<string, string, int>> { Tuple.Create("CC-VENTES", "Ventes", 1) },
+                    cufdAliases: new List<string> { "Analytique" },
+                    matrixColName: "2004",
+                    matrixColAlias: "OcrCode",
+                    itemCellValue: "ART-001",
+                    useComboBox: false,
+                    comboValidValues: null,
+                    onStatusText: null,
+                    out MockTelemetry telemetry);
+
+                ItemEvent evt = CreateMockItemEvent("139", "38", "1", 1, BoEventTypes.et_LOST_FOCUS, itemChanged: false, cflItemCodes: null);
+                Program.SBO_Application_ItemEvent("F_LOST", ref evt, out bool bubble);
+
+                return bubble &&
+                       telemetry.ExecutedQueries.Count == 0 &&
+                       telemetry.ColumnsPropertyAccessCount == 0 &&
+                       telemetry.CellWriteCount == 0;
+            });
+
+            // Test 10 : Découverte schéma CUFD -> SELECT ciblé sur U_Analytique (jamais SELECT * sur OITM)
+            AssertTest("Perf : Découverte CUFD -> SELECT ciblé \"U_Analytique\" FROM \"OITM\" (aucun SELECT *)", () =>
+            {
+                SetupMockEnvironment(
+                    itemsByCode: new Dictionary<string, Dictionary<string, string>>
+                    {
+                        { "ART-FAST", new Dictionary<string, string> { { "U_Analytique", "CC-FAST" } } }
+                    },
+                    oocrEntries: new List<Tuple<string, string, int>> { Tuple.Create("CC-FAST", "Fast", 1) },
+                    cufdAliases: new List<string> { "Analytique", "Couleur" },
+                    matrixColName: "2004",
+                    matrixColAlias: "OcrCode",
+                    itemCellValue: "ART-FAST",
+                    useComboBox: false,
+                    comboValidValues: null,
+                    onStatusText: null,
+                    out MockTelemetry telemetry);
+
+                ItemEvent evt = CreateMockItemEvent("139", "38", "1", 1, BoEventTypes.et_VALIDATE, itemChanged: true, cflItemCodes: null);
+                Program.SBO_Application_ItemEvent("F_FAST", ref evt, out bool bubble);
+
+                bool hasSelectStar = false;
+                bool hasTargetedOitm = false;
+                foreach (string q in telemetry.ExecutedQueries)
+                {
+                    if (q.Contains("SELECT * FROM \"OITM\"")) hasSelectStar = true;
+                    if (q.Contains("SELECT \"U_Analytique\" FROM \"OITM\"")) hasTargetedOitm = true;
+                }
+
+                return bubble &&
+                       hasTargetedOitm &&
+                       !hasSelectStar &&
+                       telemetry.WrittenByRow.TryGetValue(1, out string val) &&
+                       val == "CC-FAST";
+            });
+
+            // Test 11 : Déduplication CFL -> VALIDATE : 0 requête SQL supplémentaire, 0 scan colonnes, 0 réécriture, 0 Freeze inutile
+            AssertTest("Perf : CFL suivi de VALIDATE sur le même article -> 0 SQL, 0 scan colonnes, 0 écriture en double", () =>
+            {
+                SetupMockEnvironment(
+                    itemsByCode: new Dictionary<string, Dictionary<string, string>>
+                    {
+                        { "ART-DEDUP", new Dictionary<string, string> { { "U_Analytique", "CC-DEDUP" } } }
+                    },
+                    oocrEntries: new List<Tuple<string, string, int>> { Tuple.Create("CC-DEDUP", "Dedup", 1) },
+                    cufdAliases: new List<string> { "Analytique" },
+                    matrixColName: "2004",
+                    matrixColAlias: "OcrCode",
+                    itemCellValue: "ART-DEDUP",
+                    useComboBox: false,
+                    comboValidValues: null,
+                    onStatusText: null,
+                    out MockTelemetry telemetry);
+
+                ItemEvent cflEvt = CreateMockItemEvent("142", "38", "1", 1, BoEventTypes.et_CHOOSE_FROM_LIST, itemChanged: true, cflItemCodes: new[] { "ART-DEDUP" });
+                Program.SBO_Application_ItemEvent("F_DEDUP", ref cflEvt, out bool bubble1);
+
+                int queriesAfterCfl = telemetry.ExecutedQueries.Count;
+                int colScansAfterCfl = telemetry.ColumnsPropertyAccessCount;
+                int writesAfterCfl = telemetry.CellWriteCount;
+                int freezeTrueAfterCfl = telemetry.FreezeTrueCount;
+
+                // SAP déclenche et_VALIDATE juste après le CFL
+                ItemEvent valEvt = CreateMockItemEvent("142", "38", "1", 1, BoEventTypes.et_VALIDATE, itemChanged: true, cflItemCodes: null);
+                Program.SBO_Application_ItemEvent("F_DEDUP", ref valEvt, out bool bubble2);
+
+                return bubble1 && bubble2 &&
+                       writesAfterCfl == 1 &&
+                       telemetry.ExecutedQueries.Count == queriesAfterCfl &&
+                       telemetry.ColumnsPropertyAccessCount == colScansAfterCfl &&
+                       telemetry.CellWriteCount == writesAfterCfl &&
+                       telemetry.FreezeTrueCount == freezeTrueAfterCfl &&
+                       telemetry.FreezeTrueCount == telemetry.FreezeFalseCount;
+            });
+
+            // Test 12 : Cache colonnes par FormUID -> 2e ligne sur la même fenêtre = 0 scan de colonnes, 0 requête OOCR
+            AssertTest("Perf : 2e ligne (autre article) sur le même document -> 0 scan Columns, 0 requête OOCR, 1 seule requête OITM", () =>
+            {
+                SetupMockEnvironment(
+                    itemsByCode: new Dictionary<string, Dictionary<string, string>>
+                    {
+                        { "ART-L1", new Dictionary<string, string> { { "U_Analytique", "CC-1" } } },
+                        { "ART-L2", new Dictionary<string, string> { { "U_Analytique", "CC-2" } } }
+                    },
+                    oocrEntries: new List<Tuple<string, string, int>>
+                    {
+                        Tuple.Create("CC-1", "Centre 1", 1),
+                        Tuple.Create("CC-2", "Centre 2", 1)
+                    },
+                    cufdAliases: new List<string> { "Analytique" },
+                    matrixColName: "2004",
+                    matrixColAlias: "OcrCode",
+                    itemCellValue: "ART-L1",
+                    useComboBox: false,
+                    comboValidValues: null,
+                    onStatusText: null,
+                    out MockTelemetry telemetry);
+
+                ItemEvent evt1 = CreateMockItemEvent("139", "38", "1", 1, BoEventTypes.et_CHOOSE_FROM_LIST, itemChanged: true, cflItemCodes: new[] { "ART-L1" });
+                Program.SBO_Application_ItemEvent("F_MULTIROW", ref evt1, out bool b1);
+
+                int queriesAfterRow1 = telemetry.ExecutedQueries.Count;
+                int colScansAfterRow1 = telemetry.ColumnsPropertyAccessCount;
+
+                ItemEvent evt2 = CreateMockItemEvent("139", "38", "1", 2, BoEventTypes.et_CHOOSE_FROM_LIST, itemChanged: true, cflItemCodes: new[] { "ART-L2" });
+                Program.SBO_Application_ItemEvent("F_MULTIROW", ref evt2, out bool b2);
+
+                int newQueries = telemetry.ExecutedQueries.Count - queriesAfterRow1;
+                return b1 && b2 &&
+                       newQueries == 1 && // Uniquement SELECT "U_Analytique" FROM "OITM" pour ART-L2 (0 OOCR, 0 CUFD)
+                       telemetry.ColumnsPropertyAccessCount == colScansAfterRow1 && // 0 scan matrice !
+                       telemetry.WrittenByRow[1] == "CC-1" &&
+                       telemetry.WrittenByRow[2] == "CC-2";
+            });
+
+            // Test 13 : Sélection multiple d'articles dans ChooseFromList (3 articles d'un coup -> 3 lignes remplies + 1 seul Freeze)
+            AssertTest("Métier : Multi-sélection CFL de 3 articles remplit les lignes 1, 2 et 3 en un seul Freeze", () =>
+            {
+                SetupMockEnvironment(
+                    itemsByCode: new Dictionary<string, Dictionary<string, string>>
+                    {
+                        { "ART-M1", new Dictionary<string, string> { { "U_Analytique", "CC-A" } } },
+                        { "ART-M2", new Dictionary<string, string> { { "U_Analytique", "CC-B" } } },
+                        { "ART-M3", new Dictionary<string, string> { { "U_Analytique", "CC-C" } } }
+                    },
+                    oocrEntries: new List<Tuple<string, string, int>>
+                    {
+                        Tuple.Create("CC-A", "A", 1),
+                        Tuple.Create("CC-B", "B", 1),
+                        Tuple.Create("CC-C", "C", 1)
+                    },
+                    cufdAliases: new List<string> { "Analytique" },
+                    matrixColName: "2004",
+                    matrixColAlias: "OcrCode",
+                    itemCellValue: "",
+                    useComboBox: false,
+                    comboValidValues: null,
+                    onStatusText: null,
+                    out MockTelemetry telemetry);
+
+                ItemEvent cflMulti = CreateMockItemEvent("139", "38", "1", 1, BoEventTypes.et_CHOOSE_FROM_LIST, itemChanged: true, cflItemCodes: new[] { "ART-M1", "ART-M2", "ART-M3" });
+                Program.SBO_Application_ItemEvent("F_MULTISELECT", ref cflMulti, out bool bubble);
+
+                return bubble &&
+                       telemetry.WrittenByRow.TryGetValue(1, out string v1) && v1 == "CC-A" &&
+                       telemetry.WrittenByRow.TryGetValue(2, out string v2) && v2 == "CC-B" &&
+                       telemetry.WrittenByRow.TryGetValue(3, out string v3) && v3 == "CC-C" &&
+                       telemetry.FreezeTrueCount == 1 &&
+                       telemetry.FreezeFalseCount == 1;
+            });
+
+            // Test 14 : Récupération automatique si SAP écrase la cellule entre CFL et VALIDATE (même si ItemChanged=false)
+            AssertTest("Fiabilité : Si SAP écrase le centre de coût après CFL, VALIDATE le rétablit sans requête SQL", () =>
+            {
+                SetupMockEnvironment(
+                    itemsByCode: new Dictionary<string, Dictionary<string, string>>
+                    {
+                        { "ART-RECOVER", new Dictionary<string, string> { { "U_Analytique", "CC-KEEP" } } }
+                    },
+                    oocrEntries: new List<Tuple<string, string, int>> { Tuple.Create("CC-KEEP", "Keep", 1) },
+                    cufdAliases: new List<string> { "Analytique" },
+                    matrixColName: "2004",
+                    matrixColAlias: "OcrCode",
+                    itemCellValue: "ART-RECOVER",
+                    useComboBox: false,
+                    comboValidValues: null,
+                    onStatusText: null,
+                    out MockTelemetry telemetry);
+
+                ItemEvent cflEvt = CreateMockItemEvent("139", "38", "1", 1, BoEventTypes.et_CHOOSE_FROM_LIST, itemChanged: true, cflItemCodes: new[] { "ART-RECOVER" });
+                Program.SBO_Application_ItemEvent("F_RECOVER", ref cflEvt, out bool b1);
+
+                // Simule SAP B1 écrasant la cellule juste après le CFL
+                telemetry.WrittenByRow[1] = "";
+                int queriesBeforeRecover = telemetry.ExecutedQueries.Count;
+
+                // SAP déclenche VALIDATE même avec ItemChanged=false
+                ItemEvent valEvt = CreateMockItemEvent("139", "38", "1", 1, BoEventTypes.et_VALIDATE, itemChanged: false, cflItemCodes: null);
+                Program.SBO_Application_ItemEvent("F_RECOVER", ref valEvt, out bool b2);
+
+                return b1 && b2 &&
+                       telemetry.WrittenByRow[1] == "CC-KEEP" &&
+                       telemetry.ExecutedQueries.Count == queriesBeforeRecover;
+            });
+
+            // Test 15 : et_FORM_CLOSE purge le cache de colonnes du formulaire fermé
+            AssertTest("Mémoire : et_FORM_CLOSE libère le cache de colonnes du formulaire fermé", () =>
+            {
+                SetupMockEnvironment(
+                    itemsByCode: new Dictionary<string, Dictionary<string, string>>
+                    {
+                        { "ART-CLOSE", new Dictionary<string, string> { { "U_Analytique", "CC-CLOSE" } } }
+                    },
+                    oocrEntries: new List<Tuple<string, string, int>> { Tuple.Create("CC-CLOSE", "Close", 1) },
+                    cufdAliases: new List<string> { "Analytique" },
+                    matrixColName: "2004",
+                    matrixColAlias: "OcrCode",
+                    itemCellValue: "ART-CLOSE",
+                    useComboBox: false,
+                    comboValidValues: null,
+                    onStatusText: null,
+                    out MockTelemetry telemetry);
+
+                ItemEvent evt1 = CreateMockItemEvent("139", "38", "1", 1, BoEventTypes.et_VALIDATE, itemChanged: true, cflItemCodes: null);
+                Program.SBO_Application_ItemEvent("F_CLOSABLE", ref evt1, out _);
+                int scansBeforeClose = telemetry.ColumnsPropertyAccessCount;
+
+                // Fermeture du formulaire -> purge du cache F_CLOSABLE
+                ItemEvent closeEvt = CreateMockItemEvent("139", "", "", 0, BoEventTypes.et_FORM_CLOSE, itemChanged: false, cflItemCodes: null);
+                Program.SBO_Application_ItemEvent("F_CLOSABLE", ref closeEvt, out _);
+
+                // Réouverture avec même FormUID -> doit re-découvrir les colonnes
+                telemetry.WrittenByRow[1] = "";
+                ItemEvent evt2 = CreateMockItemEvent("139", "38", "1", 1, BoEventTypes.et_VALIDATE, itemChanged: true, cflItemCodes: null);
+                Program.SBO_Application_ItemEvent("F_CLOSABLE", ref evt2, out _);
+
+                return scansBeforeClose > 0 &&
+                       telemetry.ColumnsPropertyAccessCount > scansBeforeClose &&
+                       telemetry.WrittenByRow[1] == "CC-CLOSE";
             });
 
             LogLine("------------------------------------------------------------");
@@ -213,15 +483,19 @@ namespace SAP_Analytix
             BoStatusBarMessageType lastMsgType = BoStatusBarMessageType.smt_None;
 
             SetupMockEnvironment(
-                itemDbValues: new Dictionary<string, string> { { "U_Analytique", expectedCostCenter } },
+                itemsByCode: new Dictionary<string, Dictionary<string, string>>
+                {
+                    { itemCode, new Dictionary<string, string> { { "U_Analytique", expectedCostCenter } } }
+                },
                 oocrEntries: null,
+                cufdAliases: new List<string> { "Analytique" },
                 matrixColName: activeColName,
                 matrixColAlias: activeColName,
                 itemCellValue: eventType == BoEventTypes.et_CHOOSE_FROM_LIST ? "" : itemCode,
                 useComboBox: useComboBox,
                 comboValidValues: null,
                 onStatusText: (txt, t) => { lastStatusText = txt; lastMsgType = t; },
-                out var getWrittenValue);
+                out MockTelemetry telemetry);
 
             ItemEvent evt = CreateMockItemEvent(
                 formTypeEx,
@@ -230,11 +504,11 @@ namespace SAP_Analytix
                 1,
                 eventType,
                 itemChanged: true,
-                cflItemCode: eventType == BoEventTypes.et_CHOOSE_FROM_LIST ? itemCode : null);
+                cflItemCodes: eventType == BoEventTypes.et_CHOOSE_FROM_LIST ? new[] { itemCode } : null);
 
             Program.SBO_Application_ItemEvent("F_TEST", ref evt, out bool bubble);
 
-            string actual = getWrittenValue();
+            string actual = telemetry.WrittenByRow.TryGetValue(1, out string w) ? w : string.Empty;
             return bubble &&
                    actual == expectedCostCenter &&
                    lastMsgType == BoStatusBarMessageType.smt_Success &&
@@ -246,23 +520,29 @@ namespace SAP_Analytix
             string lastStatusText = string.Empty;
             BoStatusBarMessageType lastMsgType = BoStatusBarMessageType.smt_None;
             string itemField = dimCode == 1 ? "OcrCode" : $"OcrCode{dimCode}";
+            string itemCode = $"ART-AXE{dimCode}";
 
             SetupMockEnvironment(
-                itemDbValues: new Dictionary<string, string> { { itemField, costCenter } },
+                itemsByCode: new Dictionary<string, Dictionary<string, string>>
+                {
+                    { itemCode, new Dictionary<string, string> { { itemField, costCenter } } }
+                },
                 oocrEntries: new List<Tuple<string, string, int>> { Tuple.Create(costCenter, costCenter, dimCode) },
+                cufdAliases: null, // Pas de UDF CUFD -> teste le fallback sur OcrCode..OcrCode5
                 matrixColName: matrixColUID,
                 matrixColAlias: matrixColAlias,
-                itemCellValue: $"ART-AXE{dimCode}",
+                itemCellValue: itemCode,
                 useComboBox: false,
                 comboValidValues: null,
                 onStatusText: (txt, t) => { lastStatusText = txt; lastMsgType = t; },
-                out var getWrittenValue);
+                out MockTelemetry telemetry);
 
-            ItemEvent evt = CreateMockItemEvent("139", "38", "1", 1, BoEventTypes.et_VALIDATE, itemChanged: true, cflItemCode: null);
+            ItemEvent evt = CreateMockItemEvent("139", "38", "1", 1, BoEventTypes.et_VALIDATE, itemChanged: true, cflItemCodes: null);
             Program.SBO_Application_ItemEvent("F_DIM", ref evt, out bool bubble);
 
+            string actual = telemetry.WrittenByRow.TryGetValue(1, out string w) ? w : string.Empty;
             return bubble &&
-                   getWrittenValue() == costCenter &&
+                   actual == costCenter &&
                    lastMsgType == BoStatusBarMessageType.smt_Success &&
                    lastStatusText.Contains(costCenter);
         }
@@ -273,21 +553,26 @@ namespace SAP_Analytix
             BoStatusBarMessageType lastMsgType = BoStatusBarMessageType.smt_None;
 
             SetupMockEnvironment(
-                itemDbValues: new Dictionary<string, string> { { "U_Analytique", udfCostCenter } },
+                itemsByCode: new Dictionary<string, Dictionary<string, string>>
+                {
+                    { "ART-UDF-DIM3", new Dictionary<string, string> { { "U_Analytique", udfCostCenter } } }
+                },
                 oocrEntries: new List<Tuple<string, string, int>> { Tuple.Create(udfCostCenter, udfCostCenter, oocrDimCode) },
+                cufdAliases: new List<string> { "Analytique" },
                 matrixColName: matrixColUID,
                 matrixColAlias: matrixColAlias,
                 itemCellValue: "ART-UDF-DIM3",
                 useComboBox: false,
                 comboValidValues: null,
                 onStatusText: (txt, t) => { lastStatusText = txt; lastMsgType = t; },
-                out var getWrittenValue);
+                out MockTelemetry telemetry);
 
-            ItemEvent evt = CreateMockItemEvent("142", "38", "1", 1, BoEventTypes.et_VALIDATE, itemChanged: true, cflItemCode: null);
+            ItemEvent evt = CreateMockItemEvent("142", "38", "1", 1, BoEventTypes.et_VALIDATE, itemChanged: true, cflItemCodes: null);
             Program.SBO_Application_ItemEvent("F_UDF_DIM", ref evt, out bool bubble);
 
+            string actual = telemetry.WrittenByRow.TryGetValue(1, out string w) ? w : string.Empty;
             return bubble &&
-                   getWrittenValue() == udfCostCenter &&
+                   actual == udfCostCenter &&
                    lastMsgType == BoStatusBarMessageType.smt_Success &&
                    lastStatusText.Contains(udfCostCenter);
         }
@@ -296,73 +581,82 @@ namespace SAP_Analytix
         {
             string lastStatusText = string.Empty;
             BoStatusBarMessageType lastMsgType = BoStatusBarMessageType.smt_None;
+            string itemCode = $"ART-LBL-{dimCode}";
 
             SetupMockEnvironment(
-                itemDbValues: new Dictionary<string, string> { { "U_Analytique", labelInItem } },
+                itemsByCode: new Dictionary<string, Dictionary<string, string>>
+                {
+                    { itemCode, new Dictionary<string, string> { { "U_Analytique", labelInItem } } }
+                },
                 oocrEntries: new List<Tuple<string, string, int>> { Tuple.Create(expectedOcrCode, labelInItem, dimCode) },
+                cufdAliases: new List<string> { "Analytique" },
                 matrixColName: matrixColUID,
                 matrixColAlias: matrixColAlias,
-                itemCellValue: $"ART-LBL-{dimCode}",
+                itemCellValue: itemCode,
                 useComboBox: false,
                 comboValidValues: null,
                 onStatusText: (txt, t) => { lastStatusText = txt; lastMsgType = t; },
-                out var getWrittenValue);
+                out MockTelemetry telemetry);
 
-            ItemEvent evt = CreateMockItemEvent("133", "38", "1", 1, BoEventTypes.et_VALIDATE, itemChanged: true, cflItemCode: null);
+            ItemEvent evt = CreateMockItemEvent("133", "38", "1", 1, BoEventTypes.et_VALIDATE, itemChanged: true, cflItemCodes: null);
             Program.SBO_Application_ItemEvent("F_LBL", ref evt, out bool bubble);
 
+            string actual = telemetry.WrittenByRow.TryGetValue(1, out string w) ? w : string.Empty;
             return bubble &&
-                   getWrittenValue() == expectedOcrCode &&
+                   actual == expectedOcrCode &&
                    lastMsgType == BoStatusBarMessageType.smt_Success &&
                    lastStatusText.Contains(expectedOcrCode);
         }
 
         private static void SetupMockEnvironment(
-            Dictionary<string, string> itemDbValues,
+            Dictionary<string, Dictionary<string, string>> itemsByCode,
             List<Tuple<string, string, int>> oocrEntries,
+            List<string> cufdAliases,
             string matrixColName,
             string matrixColAlias,
             string itemCellValue,
             bool useComboBox,
             List<Tuple<string, string>> comboValidValues,
             Action<string, BoStatusBarMessageType> onStatusText,
-            out Func<string> getWrittenValue)
+            out MockTelemetry telemetry)
         {
-            string writtenValue = string.Empty;
-            getWrittenValue = () => writtenValue;
+            Program.ResetCaches();
+            var localTelemetry = new MockTelemetry();
+            telemetry = localTelemetry;
 
-            var fieldNames = new List<string>(itemDbValues.Keys);
-            var mockItemFields = DynamicComMock.Create<SAPbobsCOM.Fields>((method, args) =>
+            Dictionary<string, string> FindItemFields(string query)
             {
-                if (method == "get_Count") return fieldNames.Count;
-                if (method == "Item")
-                {
-                    string key = args[0] is int idx ? fieldNames[idx] : Convert.ToString(args[0]);
-                    if (!itemDbValues.TryGetValue(key, out string val))
-                        throw new Exception("Field not found");
-                    return DynamicComMock.Create<SAPbobsCOM.Field>((m, a) =>
-                    {
-                        if (m == "get_Name") return key;
-                        if (m == "get_Value") return val;
-                        return null;
-                    });
-                }
-                return null;
-            });
-
-            Tuple<string, string, int> FindMatchingOocr(string query)
-            {
-                if (oocrEntries == null || string.IsNullOrEmpty(query))
+                if (itemsByCode == null || itemsByCode.Count == 0)
                     return null;
-                foreach (var entry in oocrEntries)
+
+                foreach (KeyValuePair<string, Dictionary<string, string>> kvp in itemsByCode)
                 {
-                    if (query.IndexOf($"'{entry.Item1}'", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        query.IndexOf($"'{entry.Item2}'", StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        return entry;
-                    }
+                    if (query.IndexOf($"'{kvp.Key}'", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return kvp.Value;
                 }
                 return null;
+            }
+
+            SAPbobsCOM.Fields CreateMockFields(Dictionary<string, object> rowDict)
+            {
+                var keys = new List<string>(rowDict.Keys);
+                return DynamicComMock.Create<SAPbobsCOM.Fields>((fm, fa) =>
+                {
+                    if (fm == "get_Count") return keys.Count;
+                    if (fm == "Item")
+                    {
+                        string key = fa[0] is int idx ? keys[idx] : Convert.ToString(fa[0]);
+                        if (!rowDict.TryGetValue(key, out object val))
+                            throw new Exception("Field not found: " + key);
+                        return DynamicComMock.Create<SAPbobsCOM.Field>((flm, fla) =>
+                        {
+                            if (flm == "get_Name") return key;
+                            if (flm == "get_Value") return val;
+                            return null;
+                        });
+                    }
+                    return null;
+                });
             }
 
             Program.oCompany = DynamicComMock.Create<SAPbobsCOM.Company>((method, args) =>
@@ -370,45 +664,78 @@ namespace SAP_Analytix
                 if (method == "get_Connected") return true;
                 if (method == "GetBusinessObject")
                 {
-                    string lastQuery = string.Empty;
+                    var currentRows = new List<Dictionary<string, object>>();
+                    int cursor = 0;
+
                     return DynamicComMock.Create<SAPbobsCOM.Recordset>((rm, ra) =>
                     {
-                        if (rm == "DoQuery") { lastQuery = Convert.ToString(ra[0]); return null; }
-                        if (rm == "get_EoF")
+                        if (rm == "DoQuery")
                         {
-                            if (lastQuery.Contains("\"OOCR\""))
-                                return FindMatchingOocr(lastQuery) == null;
-                            if (lastQuery.Contains("\"OPRC\""))
-                                return true;
-                            return false;
-                        }
-                        if (rm == "get_Fields")
-                        {
-                            if (lastQuery.Contains("\"OOCR\""))
+                            string q = Convert.ToString(ra[0]) ?? string.Empty;
+                            localTelemetry.ExecutedQueries.Add(q);
+                            currentRows.Clear();
+                            cursor = 0;
+
+                            if (q.Contains("\"CUFD\""))
                             {
-                                var match = FindMatchingOocr(lastQuery);
-                                return DynamicComMock.Create<SAPbobsCOM.Fields>((fm, fa) =>
+                                if (cufdAliases != null)
                                 {
-                                    if (fm == "Item")
+                                    foreach (string alias in cufdAliases)
                                     {
-                                        string colKey = Convert.ToString(fa[0]);
-                                        object colVal = null;
-                                        if (match != null)
+                                        currentRows.Add(new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)
                                         {
-                                            if (colKey == "OcrCode") colVal = match.Item1;
-                                            else if (colKey == "OcrName") colVal = match.Item2;
-                                            else if (colKey == "DimCode") colVal = match.Item3;
-                                        }
-                                        return DynamicComMock.Create<SAPbobsCOM.Field>((flm, fla) =>
-                                        {
-                                            if (flm == "get_Value") return colVal;
-                                            return null;
+                                            { "AliasID", alias }
                                         });
                                     }
-                                    return null;
-                                });
+                                }
                             }
-                            return mockItemFields;
+                            else if (q.Contains("\"OOCR\""))
+                            {
+                                if (oocrEntries != null)
+                                {
+                                    bool isFiltered = q.IndexOf("WHERE", StringComparison.OrdinalIgnoreCase) >= 0;
+                                    foreach (var entry in oocrEntries)
+                                    {
+                                        if (!isFiltered ||
+                                            q.IndexOf($"'{entry.Item1}'", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                            q.IndexOf($"'{entry.Item2}'", StringComparison.OrdinalIgnoreCase) >= 0)
+                                        {
+                                            currentRows.Add(new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)
+                                            {
+                                                { "OcrCode", entry.Item1 },
+                                                { "OcrName", entry.Item2 },
+                                                { "DimCode", entry.Item3 }
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            else if (q.Contains("\"OPRC\""))
+                            {
+                                // Aucun enregistrement OPRC dans ce mock
+                            }
+                            else if (q.Contains("\"OITM\""))
+                            {
+                                var itemMap = FindItemFields(q);
+                                if (itemMap != null)
+                                {
+                                    var rowObj = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+                                    foreach (var kvp in itemMap)
+                                    {
+                                        rowObj[kvp.Key] = kvp.Value;
+                                    }
+                                    currentRows.Add(rowObj);
+                                }
+                            }
+                            return null;
+                        }
+                        if (rm == "get_EoF") return cursor >= currentRows.Count;
+                        if (rm == "MoveNext") { cursor++; return null; }
+                        if (rm == "get_Fields")
+                        {
+                            if (cursor < currentRows.Count)
+                                return CreateMockFields(currentRows[cursor]);
+                            return CreateMockFields(new Dictionary<string, object>());
                         }
                         return null;
                     });
@@ -449,18 +776,24 @@ namespace SAP_Analytix
                 return null;
             });
 
-            object mockTargetCell;
-            if (!useComboBox)
+            object CreateMockTargetCell(int row)
             {
-                mockTargetCell = DynamicComMock.Create<SAPbouiCOM.EditText>((method, args) =>
+                if (!useComboBox)
                 {
-                    if (method == "get_Value") return writtenValue;
-                    if (method == "set_Value") { writtenValue = Convert.ToString(args[0]); return null; }
-                    return null;
-                });
-            }
-            else
-            {
+                    return DynamicComMock.Create<SAPbouiCOM.EditText>((method, args) =>
+                    {
+                        if (method == "get_Value")
+                            return localTelemetry.WrittenByRow.TryGetValue(row, out string cur) ? cur : string.Empty;
+                        if (method == "set_Value")
+                        {
+                            localTelemetry.WrittenByRow[row] = Convert.ToString(args[0]);
+                            localTelemetry.CellWriteCount++;
+                            return null;
+                        }
+                        return null;
+                    });
+                }
+
                 SAPbouiCOM.ValidValues mockValidValues = null;
                 if (comboValidValues != null)
                 {
@@ -482,9 +815,19 @@ namespace SAP_Analytix
                     });
                 }
 
-                mockTargetCell = DynamicComMock.Create<SAPbouiCOM.ComboBox>((method, args) =>
+                return DynamicComMock.Create<SAPbouiCOM.ComboBox>((method, args) =>
                 {
-                    if (method == "get_Selected") return null;
+                    if (method == "get_Selected")
+                    {
+                        if (!localTelemetry.WrittenByRow.TryGetValue(row, out string cur) || string.IsNullOrEmpty(cur))
+                            return null;
+                        return DynamicComMock.Create<SAPbouiCOM.ValidValue>((vm, va) =>
+                        {
+                            if (vm == "get_Value") return cur;
+                            if (vm == "get_Description") return cur;
+                            return null;
+                        });
+                    }
                     if (method == "get_ValidValues") return mockValidValues;
                     if (method == "Select")
                     {
@@ -492,12 +835,13 @@ namespace SAP_Analytix
                         if (keyType == BoSearchKey.psk_Index && comboValidValues != null)
                         {
                             int idx = Convert.ToInt32(args[0]);
-                            writtenValue = comboValidValues[idx].Item1;
+                            localTelemetry.WrittenByRow[row] = comboValidValues[idx].Item1;
                         }
                         else
                         {
-                            writtenValue = Convert.ToString(args[0]);
+                            localTelemetry.WrittenByRow[row] = Convert.ToString(args[0]);
                         }
+                        localTelemetry.CellWriteCount++;
                         return null;
                     }
                     return null;
@@ -507,12 +851,17 @@ namespace SAP_Analytix
             var mockMatrix = DynamicComMock.Create<SAPbouiCOM.Matrix>((method, args) =>
             {
                 if (method == "get_RowCount") return 5;
-                if (method == "get_Columns") return mockColumns;
+                if (method == "get_Columns")
+                {
+                    localTelemetry.ColumnsPropertyAccessCount++;
+                    return mockColumns;
+                }
                 if (method == "GetCellSpecific")
                 {
                     string col = Convert.ToString(args[0]);
+                    int row = Convert.ToInt32(args[1]);
                     if (col == "1") return mockItemCell;
-                    if (col == matrixColName) return mockTargetCell;
+                    if (col == matrixColName) return CreateMockTargetCell(row);
                 }
                 return null;
             });
@@ -532,7 +881,13 @@ namespace SAP_Analytix
             var mockForm = DynamicComMock.Create<SAPbouiCOM.Form>((method, args) =>
             {
                 if (method == "get_Items") return mockFormItems;
-                if (method == "Freeze") return null;
+                if (method == "Freeze")
+                {
+                    bool frz = Convert.ToBoolean(args[0]);
+                    if (frz) localTelemetry.FreezeTrueCount++;
+                    else localTelemetry.FreezeFalseCount++;
+                    return null;
+                }
                 return null;
             });
 
@@ -566,19 +921,23 @@ namespace SAP_Analytix
             int row,
             BoEventTypes eventType,
             bool itemChanged,
-            string cflItemCode)
+            string[] cflItemCodes)
         {
-            var mockDataTable = cflItemCode == null ? null : DynamicComMock.Create<SAPbouiCOM.DataTable>((m, a) =>
+            var mockDataTable = cflItemCodes == null ? null : DynamicComMock.Create<SAPbouiCOM.DataTable>((m, a) =>
             {
                 if (m == "get_Rows")
                 {
                     return DynamicComMock.Create<SAPbouiCOM.DataRows>((rm, ra) =>
                     {
-                        if (rm == "get_Count") return 1;
+                        if (rm == "get_Count") return cflItemCodes.Length;
                         return null;
                     });
                 }
-                if (m == "GetValue") return cflItemCode;
+                if (m == "GetValue")
+                {
+                    int idx = Convert.ToInt32(a[1]);
+                    return cflItemCodes[idx];
+                }
                 return null;
             });
 
