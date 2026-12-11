@@ -499,6 +499,107 @@ namespace SAP_Analytix
                        telemetry.WrittenByRow[1] == "CC-TPL";
             });
 
+            // Test 17 : Scénario réel SAP B1 10.0 (Form 142, col 2003 = OcrCode2, GetAsXML -> 0 scan COM Columns + préservation cache sur CellNotEditable)
+            AssertTest("Perf SAP B1 10.0 : oForm.GetAsXML (col 2003=OcrCode2, 0 scan Columns) + cache préservé si cellule verrouillée pendant CFL", () =>
+            {
+                SetupMockEnvironment(
+                    itemsByCode: new Dictionary<string, Dictionary<string, string>>
+                    {
+                        { "ART-B1-142", new Dictionary<string, string> { { "U_Analytique", "DC00" } } }
+                    },
+                    oocrEntries: new List<Tuple<string, string, int>> { Tuple.Create("DC00", "SCE COMMERCIAL FRAIS GENERAUX", 2) },
+                    cufdAliases: new List<string> { "Analytique" },
+                    matrixColName: "2003",
+                    matrixColAlias: "OcrCode2",
+                    itemCellValue: "ART-B1-142",
+                    useComboBox: false,
+                    comboValidValues: null,
+                    onStatusText: null,
+                    out MockTelemetry telemetry);
+
+                bool rowLockedDuringCfl = true;
+                string writtenCol2003 = string.Empty;
+
+                string form142Xml =
+                    "<Application><forms><action type=\"add\"><form uid=\"F_142\" FormType=\"142\">" +
+                    "<items><action type=\"add\"><item uid=\"38\" type=\"127\"><specific><columns><action type=\"add\">" +
+                    "<column uid=\"1\" visible=\"1\" editable=\"1\"><databind databound=\"1\" table=\"POR1\" alias=\"ItemCode\" /></column>" +
+                    "<column uid=\"2003\" visible=\"1\" editable=\"1\"><databind databound=\"1\" table=\"POR1\" alias=\"OcrCode2\" /></column>" +
+                    "<column uid=\"2005\" visible=\"1\" editable=\"1\"><databind databound=\"1\" table=\"POR1\" alias=\"OcrCode4\" /></column>" +
+                    "</action></columns></specific></item></action></items></form></action></forms></Application>";
+
+                var mockEdit2003 = DynamicComMock.Create<SAPbouiCOM.EditText>((m, a) =>
+                {
+                    if (m == "get_Value") return writtenCol2003;
+                    if (m == "set_Value")
+                    {
+                        if (rowLockedDuringCfl)
+                            throw new InvalidOperationException("Item - Form item is not editable");
+                        writtenCol2003 = Convert.ToString(a[0]);
+                    }
+                    return null;
+                });
+
+                var mockEditItem = DynamicComMock.Create<SAPbouiCOM.EditText>((m, a) =>
+                {
+                    if (m == "get_Value") return "ART-B1-142";
+                    return null;
+                });
+
+                var mockMatrix = DynamicComMock.Create<SAPbouiCOM.Matrix>((m, a) =>
+                {
+                    if (m == "get_RowCount") return 3;
+                    if (m == "get_Columns")
+                    {
+                        telemetry.ColumnsPropertyAccessCount++;
+                        return null;
+                    }
+                    if (m == "GetCellSpecific")
+                    {
+                        string col = Convert.ToString(a[0]);
+                        if (col == "1") return mockEditItem;
+                        if (col == "2003") return mockEdit2003;
+                    }
+                    return null;
+                });
+
+                var mockItem = DynamicComMock.Create<SAPbouiCOM.Item>((m, a) => m == "get_Specific" ? mockMatrix : null);
+                var mockItems = DynamicComMock.Create<SAPbouiCOM.Items>((m, a) => m == "Item" ? mockItem : null);
+                var mockForm = DynamicComMock.Create<SAPbouiCOM.Form>((m, a) =>
+                {
+                    if (m == "get_Items") return mockItems;
+                    if (m == "GetAsXML") return form142Xml;
+                    if (m == "Freeze")
+                    {
+                        if (Convert.ToBoolean(a[0])) telemetry.FreezeTrueCount++;
+                        else telemetry.FreezeFalseCount++;
+                    }
+                    return null;
+                });
+                var mockForms = DynamicComMock.Create<SAPbouiCOM.Forms>((m, a) => m == "Item" ? mockForm : null);
+                var mockStatus = DynamicComMock.Create<SAPbouiCOM.StatusBar>((m, a) => null);
+                Program.sboApplication = DynamicComMock.Create<SAPbouiCOM.Application>((m, a) =>
+                {
+                    if (m == "get_Forms") return mockForms;
+                    if (m == "get_StatusBar") return mockStatus;
+                    return null;
+                });
+
+                // 1) CFL : la ligne est verrouillée ("Form item is not editable") -> 0 accès oMatrix.Columns, cache NON vidé !
+                ItemEvent cflEvt = CreateMockItemEvent("142", "38", "1", 1, BoEventTypes.et_CHOOSE_FROM_LIST, itemChanged: false, cflItemCodes: new[] { "ART-B1-142" });
+                Program.SBO_Application_ItemEvent("F_142", ref cflEvt, out _);
+
+                // 2) VALIDATE : SAP a déverrouillé la ligne -> écrit 'DC00' dans col 2003 (pas 2005 !) avec Freeze(true/false) et 0 scan Columns
+                rowLockedDuringCfl = false;
+                ItemEvent valEvt = CreateMockItemEvent("142", "38", "1", 1, BoEventTypes.et_VALIDATE, itemChanged: false, cflItemCodes: null);
+                Program.SBO_Application_ItemEvent("F_142", ref valEvt, out _);
+
+                return telemetry.ColumnsPropertyAccessCount == 0 &&
+                       writtenCol2003 == "DC00" &&
+                       telemetry.FreezeTrueCount == telemetry.FreezeFalseCount &&
+                       telemetry.FreezeTrueCount >= 1;
+            });
+
             LogLine("------------------------------------------------------------");
             LogLine($"Résultat : {passed} test(s) réussi(s), {failed} échec(s).");
             LogLine("============================================================");

@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
+using System.Xml.Linq;
 using SAPbobsCOM;
 using SAPbouiCOM;
 
@@ -61,7 +62,7 @@ namespace SAP_Analytix
         private static readonly TimeSpan CostCenterCacheTtl = TimeSpan.FromMinutes(30);
         private static readonly TimeSpan ItemCacheTtl = TimeSpan.FromMinutes(2);
         private static readonly TimeSpan TypeLayoutTtl = TimeSpan.FromMinutes(10);
-        private static readonly TimeSpan PendingVerificationTtl = TimeSpan.FromSeconds(3);
+        private static readonly TimeSpan PendingVerificationTtl = TimeSpan.FromSeconds(6);
         private const int MaxItemCacheEntries = 2000;
 
         private sealed class CostCenterEntry
@@ -95,11 +96,13 @@ namespace SAP_Analytix
             public int Row;
             public string ItemCode;
             public DateTime CreatedAtUtc;
+            public int RetryCount;
         }
 
         private enum WriteCellOutcome
         {
             Failed,
+            CellNotEditable,
             AlreadyUpToDate,
             Written
         }
@@ -130,10 +133,12 @@ namespace SAP_Analytix
         private static readonly Dictionary<string, FormColumnLayout> _typeLayoutTemplates =
             new Dictionary<string, FormColumnLayout>(StringComparer.OrdinalIgnoreCase);
 
-        // Vérification différée post-CFL (au cas où SAP écrase le centre de coût juste après et_CHOOSE_FROM_LIST)
+        // Vérification et écriture différée hors callback COM ItemEvent (évite le blocage de réentrance SAP de ~2.5s)
         private static readonly Dictionary<string, PendingRowVerification> _pendingVerifications =
             new Dictionary<string, PendingRowVerification>(StringComparer.Ordinal);
+        private static readonly object _pendingLock = new object();
         private static System.Windows.Forms.Timer _verificationTimer;
+        private static Control _uiDispatcher;
 
         // Journalisation asynchrone non-bloquante (ne fige jamais le thread UI de SAP)
         private static readonly ConcurrentQueue<string> _logQueue = new ConcurrentQueue<string>();
@@ -233,7 +238,10 @@ namespace SAP_Analytix
             _itemAnalyticalCache.Clear();
             _formColumnCache.Clear();
             _typeLayoutTemplates.Clear();
-            _pendingVerifications.Clear();
+            lock (_pendingLock)
+            {
+                _pendingVerifications.Clear();
+            }
             _lastSelectedItemCode = string.Empty;
             _lastSelectedRow = -1;
             _isProcessingEvent = false;
@@ -440,50 +448,105 @@ namespace SAP_Analytix
             if (!_isInteractiveMode)
                 return;
 
+            // Crée un handle Win32 léger sur le thread STA principal pour garantir que le Timer WinForms
+            // tourne toujours sur la pompe de messages principale (même quand armé depuis un thread RPC COM).
+            _uiDispatcher = new Control();
+            IntPtr _ = _uiDispatcher.Handle;
+
             _verificationTimer = new System.Windows.Forms.Timer
             {
-                Interval = 80
+                Interval = 40
             };
             _verificationTimer.Tick += VerificationTimer_Tick;
         }
 
-        private static void SchedulePostCflVerification(string formUID, string formTypeEx, int row, string itemCode)
+        private static void StartTimerOnUiThread(int intervalMs)
         {
-            string key = BuildPendingKey(formUID, row);
-            _pendingVerifications[key] = new PendingRowVerification
-            {
-                FormUID = formUID,
-                FormTypeEx = formTypeEx,
-                Row = row,
-                ItemCode = itemCode,
-                CreatedAtUtc = DateTime.UtcNow
-            };
+            if (!_isInteractiveMode || _verificationTimer == null)
+                return;
 
-            if (_isInteractiveMode && _verificationTimer != null)
+            int safeInterval = Math.Max(15, intervalMs);
+            void Arm()
             {
+                if (_verificationTimer == null)
+                    return;
                 _verificationTimer.Stop();
+                _verificationTimer.Interval = safeInterval;
                 _verificationTimer.Start();
             }
+
+            try
+            {
+                if (_uiDispatcher != null && _uiDispatcher.IsHandleCreated && _uiDispatcher.InvokeRequired)
+                {
+                    _uiDispatcher.BeginInvoke((MethodInvoker)Arm);
+                }
+                else
+                {
+                    Arm();
+                }
+            }
+            catch
+            {
+                // Ignorer si l'application est en cours de fermeture
+            }
+        }
+
+        private static void SchedulePostCflVerification(string formUID, string formTypeEx, int row, string itemCode, int delayMs = 300, int retryCount = 0)
+        {
+            string key = BuildPendingKey(formUID, row);
+            lock (_pendingLock)
+            {
+                DateTime createdAt = DateTime.UtcNow;
+                if (retryCount > 0 && _pendingVerifications.TryGetValue(key, out PendingRowVerification existing))
+                {
+                    createdAt = existing.CreatedAtUtc;
+                }
+
+                _pendingVerifications[key] = new PendingRowVerification
+                {
+                    FormUID = formUID,
+                    FormTypeEx = formTypeEx,
+                    Row = row,
+                    ItemCode = itemCode,
+                    CreatedAtUtc = createdAt,
+                    RetryCount = retryCount
+                };
+            }
+
+            StartTimerOnUiThread(delayMs);
         }
 
         private static string BuildPendingKey(string formUID, int row) => $"{formUID}#{row}";
 
-        private static bool HasPendingVerification(string formUID, int row)
+        private static bool TryGetPendingVerification(string formUID, int row, out PendingRowVerification pending)
         {
             string key = BuildPendingKey(formUID, row);
-            if (_pendingVerifications.TryGetValue(key, out PendingRowVerification pending))
+            lock (_pendingLock)
             {
-                if ((DateTime.UtcNow - pending.CreatedAtUtc) <= PendingVerificationTtl)
-                    return true;
+                if (_pendingVerifications.TryGetValue(key, out pending))
+                {
+                    if ((DateTime.UtcNow - pending.CreatedAtUtc) <= PendingVerificationTtl)
+                        return true;
 
-                _pendingVerifications.Remove(key);
+                    _pendingVerifications.Remove(key);
+                    pending = null;
+                }
             }
             return false;
         }
 
+        private static bool HasPendingVerification(string formUID, int row)
+        {
+            return TryGetPendingVerification(formUID, row, out _);
+        }
+
         private static void ClearPendingVerification(string formUID, int row)
         {
-            _pendingVerifications.Remove(BuildPendingKey(formUID, row));
+            lock (_pendingLock)
+            {
+                _pendingVerifications.Remove(BuildPendingKey(formUID, row));
+            }
         }
 
         private static void ClearFormState(string formUID)
@@ -493,36 +556,52 @@ namespace SAP_Analytix
 
             _formColumnCache.Remove(formUID);
 
-            if (_pendingVerifications.Count > 0)
+            lock (_pendingLock)
             {
-                var keysToRemove = new List<string>();
-                string prefix = formUID + "#";
-                foreach (string key in _pendingVerifications.Keys)
+                if (_pendingVerifications.Count > 0)
                 {
-                    if (key.StartsWith(prefix, StringComparison.Ordinal))
-                        keysToRemove.Add(key);
-                }
-                foreach (string key in keysToRemove)
-                {
-                    _pendingVerifications.Remove(key);
+                    var keysToRemove = new List<string>();
+                    string prefix = formUID + "#";
+                    foreach (string key in _pendingVerifications.Keys)
+                    {
+                        if (key.StartsWith(prefix, StringComparison.Ordinal))
+                            keysToRemove.Add(key);
+                    }
+                    foreach (string key in keysToRemove)
+                    {
+                        _pendingVerifications.Remove(key);
+                    }
                 }
             }
         }
 
         /// <summary>
-        /// Vérifie après 80 ms que SAP B1 n'a pas écrasé les codes analytiques juste après un ChooseFromList.
-        /// Si les cellules contiennent déjà la bonne valeur (cas majoritaire), ne fait aucune écriture (< 1 ms).
+        /// Applique les codes analytiques sur le thread STA principal, en dehors du callback synchrone ItemEvent
+        /// afin d'éviter la double re-validation COM de Col=1 (~2.5 s) et l'erreur "Form item is not editable" pendant CFL.
         /// </summary>
         private static void VerificationTimer_Tick(object sender, EventArgs e)
         {
             if (_verificationTimer != null)
                 _verificationTimer.Stop();
 
-            if (_isProcessingEvent || _pendingVerifications.Count == 0 || sboApplication == null)
+            if (sboApplication == null)
                 return;
 
-            var snapshot = new List<PendingRowVerification>(_pendingVerifications.Values);
-            _pendingVerifications.Clear();
+            if (_isProcessingEvent)
+            {
+                StartTimerOnUiThread(40);
+                return;
+            }
+
+            List<PendingRowVerification> snapshot;
+            lock (_pendingLock)
+            {
+                if (_pendingVerifications.Count == 0)
+                    return;
+
+                snapshot = new List<PendingRowVerification>(_pendingVerifications.Values);
+                _pendingVerifications.Clear();
+            }
 
             var groupedByForm = new Dictionary<string, List<PendingRowVerification>>(StringComparer.Ordinal);
             DateTime now = DateTime.UtcNow;
@@ -539,6 +618,8 @@ namespace SAP_Analytix
                 list.Add(item);
             }
 
+            var retryItems = new List<PendingRowVerification>();
+
             _isProcessingEvent = true;
             try
             {
@@ -549,18 +630,32 @@ namespace SAP_Analytix
                     if (rows.Count == 0 || !FormConfigurations.TryGetValue(rows[0].FormTypeEx, out FormConfig config))
                         continue;
 
+                    Stopwatch swDeferred = Stopwatch.StartNew();
                     SAPbouiCOM.Form oForm = null;
                     SAPbouiCOM.Matrix oMatrix = null;
+                    bool batchFrozen = false;
                     try
                     {
                         oForm = sboApplication.Forms.Item(formUID);
                         oMatrix = (SAPbouiCOM.Matrix)oForm.Items.Item(config.MatrixUID).Specific;
                         int rowCount = oMatrix.RowCount;
 
+                        if (rows.Count > 1)
+                        {
+                            batchFrozen = TryFreezeForm(oForm, true);
+                        }
+
                         foreach (PendingRowVerification entry in rows)
                         {
                             if (entry.Row <= 0 || entry.Row > rowCount)
+                            {
+                                if (entry.RetryCount < 6 && (DateTime.UtcNow - entry.CreatedAtUtc) <= PendingVerificationTtl)
+                                {
+                                    entry.RetryCount++;
+                                    retryItems.Add(entry);
+                                }
                                 continue;
+                            }
 
                             ItemAnalyticalData data = GetAnalyticalDataFromItem(entry.ItemCode);
                             if (data != null && data.HasAnyValue)
@@ -573,16 +668,34 @@ namespace SAP_Analytix
                                     entry.Row,
                                     data,
                                     BoEventTypes.et_VALIDATE,
-                                    emitStatusIfAlreadySet: false);
+                                    emitStatusIfAlreadySet: false,
+                                    alreadyFrozen: batchFrozen,
+                                    out bool hadNonEditableCell);
+
+                                if (hadNonEditableCell && entry.RetryCount < 6 && (DateTime.UtcNow - entry.CreatedAtUtc) <= PendingVerificationTtl)
+                                {
+                                    entry.RetryCount++;
+                                    retryItems.Add(entry);
+                                }
                             }
                         }
+
+                        swDeferred.Stop();
+                        if (_isInteractiveMode)
+                        {
+                            Log($"[PERF] DeferredApply Form={config.FormType} Rows={rows.Count} Retries={retryItems.Count} Total={swDeferred.ElapsedMilliseconds}ms");
+                        }
                     }
-                    catch
+                    catch (Exception ex)
                     {
-                        // Le formulaire a pu être fermé entre-temps
+                        Log($"Avertissement DeferredApply Form={formUID} : {ex.Message}");
                     }
                     finally
                     {
+                        if (batchFrozen)
+                        {
+                            TryFreezeForm(oForm, false);
+                        }
                         ReleaseCom(ref oMatrix);
                         ReleaseCom(ref oForm);
                     }
@@ -591,6 +704,22 @@ namespace SAP_Analytix
             finally
             {
                 _isProcessingEvent = false;
+            }
+
+            if (retryItems.Count > 0)
+            {
+                lock (_pendingLock)
+                {
+                    foreach (PendingRowVerification retry in retryItems)
+                    {
+                        string key = BuildPendingKey(retry.FormUID, retry.Row);
+                        if (!_pendingVerifications.ContainsKey(key))
+                        {
+                            _pendingVerifications[key] = retry;
+                        }
+                    }
+                }
+                StartTimerOnUiThread(140);
             }
         }
 
@@ -725,6 +854,11 @@ namespace SAP_Analytix
                             // Ignorer
                         }
 
+                        if (string.IsNullOrEmpty(itemCode) && TryGetPendingVerification(FormUID, pVal.Row, out PendingRowVerification pendingRow) && !string.IsNullOrEmpty(pendingRow.ItemCode))
+                        {
+                            itemCode = pendingRow.ItemCode;
+                        }
+
                         if (string.IsNullOrEmpty(itemCode) && _lastSelectedRow == pVal.Row && !string.IsNullOrEmpty(_lastSelectedItemCode))
                         {
                             itemCode = _lastSelectedItemCode;
@@ -750,6 +884,7 @@ namespace SAP_Analytix
 
                         if (analyticalData == null || !analyticalData.HasAnyValue)
                         {
+                            ClearPendingVerification(FormUID, targetRow);
                             if (rowsToProcess.Count == 1)
                             {
                                 string msg = $"SAP_Analytix : Aucun code analytique défini sur l'article '{itemCode}'.";
@@ -766,6 +901,36 @@ namespace SAP_Analytix
 
                     if (resolvedRows.Count == 0)
                         return;
+
+                    // Mode interactif SAP B1 :
+                    // 1) Précharge le mapping XML des colonnes du formulaire en 1 seul appel COM (~15 ms au lieu de 2 300 ms)
+                    // 2) Planifie l'écriture sur le thread STA principal HORS du callback ItemEvent :
+                    //    - évite l'échec "Form item is not editable" pendant et_CHOOSE_FROM_LIST (ligne non encore créée par SAP)
+                    //    - évite le gel de réentrance COM (~2,5 s) provoqué par la modification d'une autre cellule pendant et_VALIDATE de Col=1
+                    if (_isInteractiveMode && _uiDispatcher != null)
+                    {
+                        FormColumnLayout prewarmLayout = GetOrCreateFormLayout(FormUID, config.FormType);
+                        EnsureFormLayoutFromXml(oForm, config.MatrixUID, prewarmLayout, config.CostCenterCol, config.FormType);
+
+                        int pendingCount;
+                        lock (_pendingLock)
+                        {
+                            pendingCount = _pendingVerifications.Count;
+                        }
+
+                        int delayMs = isCflEvent
+                            ? 300
+                            : ((resolvedRows.Count > 1 || pendingCount > 1) ? 70 : 25);
+
+                        foreach (Tuple<int, string, ItemAnalyticalData> item in resolvedRows)
+                        {
+                            SchedulePostCflVerification(FormUID, pVal.FormTypeEx, item.Item1, item.Item2, delayMs: delayMs);
+                        }
+
+                        swTotal.Stop();
+                        Log($"[PERF] Evt={pVal.EventType} Form={pVal.FormTypeEx} Row={pVal.Row} Rows={resolvedRows.Count} Prewarm+Schedule={swTotal.ElapsedMilliseconds}ms (DB/Cache={dbMs}ms, Delay={delayMs}ms)");
+                        return;
+                    }
 
                     // Si plusieurs lignes (multi-sélection CFL), on fige le formulaire une seule fois pour tout le lot
                     bool batchFreeze = resolvedRows.Count > 1;
@@ -790,7 +955,8 @@ namespace SAP_Analytix
                                     item.Item3,
                                     pVal.EventType,
                                     emitStatusIfAlreadySet: false,
-                                    alreadyFrozen: batchFrozen);
+                                    alreadyFrozen: batchFrozen,
+                                    out _);
                             }
 
                             if (isCflEvent)
@@ -887,7 +1053,8 @@ namespace SAP_Analytix
                 data,
                 eventType,
                 emitStatusIfAlreadySet: true,
-                alreadyFrozen: false);
+                alreadyFrozen: false,
+                out _);
         }
 
         private static bool ApplyAnalyticalDataToRowInternal(
@@ -899,14 +1066,19 @@ namespace SAP_Analytix
             ItemAnalyticalData data,
             BoEventTypes eventType,
             bool emitStatusIfAlreadySet,
-            bool alreadyFrozen = false)
+            bool alreadyFrozen,
+            out bool hadNonEditableCell)
         {
+            hadNonEditableCell = false;
             List<string> writtenSummary = new List<string>();
             List<string> alreadySetSummary = new List<string>();
             bool anyColumnFound = false;
 
             FormColumnLayout layout = GetOrCreateFormLayout(formUID, config.FormType);
             Stopwatch swPrep = Stopwatch.StartNew();
+
+            // Découverte instantanée en 1 seul appel COM via oForm.GetAsXML() (~15 ms au lieu de 2 300 ms de scan COM)
+            EnsureFormLayoutFromXml(oForm, config.MatrixUID, layout, config.CostCenterCol, config.FormType);
 
             // Liste des variantes de valeur à essayer (code brut, code OcrCode résolu, libellé OcrName résolu)
             List<string> BuildCandidates(string primaryVal, bool includeGlobalResolved)
@@ -1016,7 +1188,7 @@ namespace SAP_Analytix
             if (_isInteractiveMode)
                 Log($"[PERF] Row={row} Recherche colonnes={swPrep.ElapsedMilliseconds}ms Cibles={targets.Count}");
 
-            // Écriture dans les cellules : on ne gèle le formulaire que si plusieurs cellules sont modifiées
+            // Écriture dans les cellules : on fige toujours le formulaire dès qu'une cellule doit être écrite
             bool localFrozen = false;
             bool anyWriteFailed = false;
             try
@@ -1032,7 +1204,7 @@ namespace SAP_Analytix
                         target.Item3,
                         beforeWrite: () =>
                         {
-                            if (targets.Count > 1 && !alreadyFrozen && !localFrozen)
+                            if (targets.Count >= 1 && !alreadyFrozen && !localFrozen)
                             {
                                 localFrozen = TryFreezeForm(oForm, true);
                             }
@@ -1049,9 +1221,14 @@ namespace SAP_Analytix
                     {
                         alreadySetSummary.Add(target.Item2);
                     }
+                    else if (outcome == WriteCellOutcome.CellNotEditable)
+                    {
+                        // La ligne est encore verrouillée par SAP : NE PAS vider le cache des colonnes !
+                        hadNonEditableCell = true;
+                    }
                     else if (outcome == WriteCellOutcome.Failed && !string.IsNullOrEmpty(formUID))
                     {
-                        // La colonne a peut-être été masquée/verrouillée dans Paramètres de formulaire
+                        // La colonne a peut-être été masquée dans Paramètres de formulaire
                         _formColumnCache.Remove(formUID);
                         _typeLayoutTemplates.Remove(config.FormType);
                         anyWriteFailed = true;
@@ -1134,6 +1311,10 @@ namespace SAP_Analytix
                         catch (Exception ex)
                         {
                             Log($"Tentative EditText col={targetColUID} val='{val}' échouée : {ex.Message}");
+                            if (IsItemNotEditableException(ex))
+                            {
+                                return WriteCellOutcome.CellNotEditable;
+                            }
                         }
                     }
                     return WriteCellOutcome.Failed;
@@ -1205,15 +1386,23 @@ namespace SAP_Analytix
                             oComboCostCenter.Select(val, BoSearchKey.psk_ByValue);
                             return WriteCellOutcome.Written;
                         }
-                        catch
+                        catch (Exception ex)
                         {
+                            if (IsItemNotEditableException(ex))
+                            {
+                                return WriteCellOutcome.CellNotEditable;
+                            }
                             try
                             {
                                 oComboCostCenter.Select(val, BoSearchKey.psk_ByDescription);
                                 return WriteCellOutcome.Written;
                             }
-                            catch
+                            catch (Exception ex2)
                             {
+                                if (IsItemNotEditableException(ex2))
+                                {
+                                    return WriteCellOutcome.CellNotEditable;
+                                }
                                 // Essayer le candidat suivant
                             }
                         }
@@ -1227,6 +1416,8 @@ namespace SAP_Analytix
             catch (Exception ex)
             {
                 Log($"Erreur écriture cellule col={targetColUID}, row={row} : {ex.Message}");
+                if (IsItemNotEditableException(ex))
+                    return WriteCellOutcome.CellNotEditable;
                 return WriteCellOutcome.Failed;
             }
             finally
@@ -1492,6 +1683,201 @@ namespace SAP_Analytix
             }
         }
 
+        private static bool IsItemNotEditableException(Exception ex)
+        {
+            if (ex == null || string.IsNullOrEmpty(ex.Message))
+                return false;
+
+            string msg = ex.Message;
+            return msg.IndexOf("not editable", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   msg.IndexOf("pas modifiable", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   msg.IndexOf("is disabled", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// <summary>
+        /// Découvre instantanément en UN SEUL appel COM (oForm.GetAsXML(), ~10-20 ms au lieu de ~2 300 ms)
+        /// toutes les colonnes visibles/éditables de la matrice (Axes 1..5 via DataBind.Alias + UDF analytiques).
+        /// </summary>
+        private static bool EnsureFormLayoutFromXml(
+            SAPbouiCOM.Form oForm,
+            string matrixUID,
+            FormColumnLayout layout,
+            string preferredUdfCol,
+            string formTypeEx)
+        {
+            if (oForm == null || layout == null || layout.FullScanCompleted || string.IsNullOrEmpty(matrixUID))
+                return layout != null && layout.FullScanCompleted;
+
+            try
+            {
+                Stopwatch swXml = Stopwatch.StartNew();
+                string xml = oForm.GetAsXML();
+                if (string.IsNullOrWhiteSpace(xml))
+                    return false;
+
+                XDocument doc = XDocument.Parse(xml);
+                XElement matrixElem = null;
+                foreach (XElement itemElem in doc.Descendants())
+                {
+                    if (!string.Equals(itemElem.Name.LocalName, "item", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    string uidAttr = GetXmlAttrIgnoreCase(itemElem, "uid");
+                    if (string.Equals(uidAttr, matrixUID, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matrixElem = itemElem;
+                        break;
+                    }
+                }
+
+                if (matrixElem == null)
+                    return false;
+
+                int totalColsParsed = 0;
+                var editableUdfs = new List<string>();
+
+                foreach (XElement colElem in matrixElem.Descendants())
+                {
+                    if (!string.Equals(colElem.Name.LocalName, "column", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    totalColsParsed++;
+                    string colUid = GetXmlAttrIgnoreCase(colElem, "uid");
+                    if (string.IsNullOrEmpty(colUid))
+                        continue;
+
+                    bool isVisible = IsXmlTruthy(GetXmlAttrIgnoreCase(colElem, "visible"), defaultIfMissing: true);
+                    bool isEditable = IsXmlTruthy(GetXmlAttrIgnoreCase(colElem, "editable"), defaultIfMissing: true);
+
+                    if (!isVisible || !isEditable)
+                    {
+                        layout.CheckedMatrixColumns[colUid] = false;
+                        continue;
+                    }
+
+                    layout.CheckedMatrixColumns[colUid] = true;
+
+                    if (colUid.StartsWith("U_", StringComparison.OrdinalIgnoreCase))
+                    {
+                        editableUdfs.Add(colUid);
+                    }
+
+                    int dim = ParseDimensionFromAlias(colUid);
+                    if (dim == 0)
+                    {
+                        foreach (XElement child in colElem.Descendants())
+                        {
+                            if (string.Equals(child.Name.LocalName, "databind", StringComparison.OrdinalIgnoreCase))
+                            {
+                                string alias = GetXmlAttrIgnoreCase(child, "alias");
+                                dim = ParseDimensionFromAlias(alias);
+                                break;
+                            }
+                        }
+                    }
+
+                    if (dim >= 1 && dim <= 5 && !layout.DimensionColumns.ContainsKey(dim))
+                    {
+                        layout.DimensionColumns[dim] = colUid;
+                    }
+                }
+
+                if (totalColsParsed == 0)
+                    return false;
+
+                // Sélection prioritaire de la colonne UDF principale parmi les UDF visibles/éditables
+                string chosenUdf = string.Empty;
+                if (!string.IsNullOrEmpty(preferredUdfCol) &&
+                    editableUdfs.Exists(u => string.Equals(u, preferredUdfCol, StringComparison.OrdinalIgnoreCase)))
+                {
+                    chosenUdf = editableUdfs.Find(u => string.Equals(u, preferredUdfCol, StringComparison.OrdinalIgnoreCase));
+                }
+                if (string.IsNullOrEmpty(chosenUdf))
+                {
+                    foreach (string cand in CandidateCustomUdfCols)
+                    {
+                        string match = editableUdfs.Find(u => string.Equals(u, cand, StringComparison.OrdinalIgnoreCase));
+                        if (!string.IsNullOrEmpty(match))
+                        {
+                            chosenUdf = match;
+                            break;
+                        }
+                    }
+                }
+                if (string.IsNullOrEmpty(chosenUdf))
+                {
+                    foreach (string u in editableUdfs)
+                    {
+                        if (u.IndexOf("Analyt", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            u.IndexOf("Cout", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            u.IndexOf("Cost", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            chosenUdf = u;
+                            break;
+                        }
+                    }
+                }
+
+                // Remplit explicitement "" pour les dimensions absentes afin d'éviter tout fallback COM ultérieur
+                var summaryParts = new List<string>();
+                for (int d = 1; d <= 5; d++)
+                {
+                    if (!layout.DimensionColumns.TryGetValue(d, out string mappedUid))
+                    {
+                        layout.DimensionColumns[d] = string.Empty;
+                    }
+                    else if (!string.IsNullOrEmpty(mappedUid))
+                    {
+                        summaryParts.Add($"Axe{d}=col {mappedUid}");
+                    }
+                }
+
+                layout.CustomUdfColumn = chosenUdf ?? string.Empty;
+                layout.CustomUdfChecked = true;
+                layout.FullScanCompleted = true;
+
+                if (!string.IsNullOrEmpty(formTypeEx) && (summaryParts.Count > 0 || !string.IsNullOrEmpty(layout.CustomUdfColumn)))
+                {
+                    _typeLayoutTemplates[formTypeEx] = layout;
+                }
+
+                swXml.Stop();
+                if (_isInteractiveMode)
+                {
+                    string udfInfo = string.IsNullOrEmpty(layout.CustomUdfColumn) ? "aucun" : layout.CustomUdfColumn;
+                    Log($"[PERF] XML Layout FormType={formTypeEx} ({totalColsParsed} cols) -> [{string.Join(", ", summaryParts)}] UDF={udfInfo} en {swXml.ElapsedMilliseconds}ms");
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string GetXmlAttrIgnoreCase(XElement elem, string attrName)
+        {
+            if (elem == null || !elem.HasAttributes)
+                return string.Empty;
+
+            foreach (XAttribute attr in elem.Attributes())
+            {
+                if (string.Equals(attr.Name.LocalName, attrName, StringComparison.OrdinalIgnoreCase))
+                    return attr.Value ?? string.Empty;
+            }
+            return string.Empty;
+        }
+
+        private static bool IsXmlTruthy(string val, bool defaultIfMissing)
+        {
+            if (string.IsNullOrEmpty(val))
+                return defaultIfMissing;
+
+            return string.Equals(val, "1", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(val, "true", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(val, "Y", StringComparison.OrdinalIgnoreCase);
+        }
+
         private static int ParseDimensionFromAlias(string alias)
         {
             if (string.IsNullOrEmpty(alias))
@@ -1525,12 +1911,13 @@ namespace SAP_Analytix
             {
                 oCols = oMatrix.Columns;
 
-                // 1. Tester d'abord les UIDs candidats connus pour cette dimension (très rapide, évite le scan complet)
+                // 1. Tester d'abord les UIDs candidats connus pour cette dimension en vérifiant aussi DataBind.Alias
+                // (car dans SAP B1 10.0, ex. Form 142, col '2003'=OcrCode2, col '2004'=OcrCode3, etc.)
                 if (DimensionColumnCandidates.TryGetValue(dimCode, out string[] candidates))
                 {
                     foreach (string colUID in candidates)
                     {
-                        if (ColumnExistsAndEditable(oCols, colUID))
+                        if (ColumnExistsEditableAndMatchesDim(oCols, colUID, dimCode))
                             return colUID;
                     }
                 }
@@ -1629,6 +2016,46 @@ namespace SAP_Analytix
             finally
             {
                 ReleaseCom(ref oCols);
+            }
+        }
+
+        private static bool ColumnExistsEditableAndMatchesDim(SAPbouiCOM.Columns oCols, string colUID, int expectedDim)
+        {
+            if (string.IsNullOrEmpty(colUID))
+                return false;
+
+            SAPbouiCOM.Column oCol = null;
+            SAPbouiCOM.DataBind db = null;
+            try
+            {
+                oCol = oCols.Item(colUID);
+                if (oCol == null || !oCol.Visible || !oCol.Editable)
+                    return false;
+
+                try
+                {
+                    db = oCol.DataBind;
+                    string alias = db?.Alias ?? string.Empty;
+                    int actualDim = ParseDimensionFromAlias(alias);
+                    // Si la colonne est liée à un autre axe OcrCodeX, ne surtout pas la confondre !
+                    if (actualDim >= 1 && actualDim <= 5 && actualDim != expectedDim)
+                        return false;
+                }
+                catch
+                {
+                    // Ignorer si DataBind non supporté
+                }
+
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                ReleaseCom(ref db);
+                ReleaseCom(ref oCol);
             }
         }
 
@@ -1773,29 +2200,37 @@ namespace SAP_Analytix
                     AddKey(entry.Name);
                 }
 
+                Stopwatch swCache = Stopwatch.StartNew();
                 oRec = (Recordset)oCompany.GetBusinessObject(BoObjectTypes.BoRecordset);
 
-                // 1. Charger OOCR (Règles de répartition)
+                // 1. Charger OOCR (Règles de répartition) — lecture XML en 1 seul appel COM (~20 ms au lieu de ~3 000 ms)
                 bool oocrQuerySucceeded = false;
                 try
                 {
                     oRec.DoQuery("SELECT \"OcrCode\", \"OcrName\", \"DimCode\" FROM \"OOCR\"");
                     oocrQuerySucceeded = true;
-                    while (!oRec.EoF)
+                    if (TryParseRecordsetCostCentersXml(oRec, "OcrCode", "OcrName", RegisterEntry, out int xmlRows))
                     {
-                        loadedAnyTable = true;
-                        fields = oRec.Fields;
-                        string code = ReadFieldString(fields, "OcrCode");
-                        string name = ReadFieldString(fields, "OcrName");
-                        string dimStr = ReadFieldString(fields, "DimCode");
-                        ReleaseCom(ref fields);
+                        if (xmlRows > 0) loadedAnyTable = true;
+                    }
+                    else
+                    {
+                        while (!oRec.EoF)
+                        {
+                            loadedAnyTable = true;
+                            fields = oRec.Fields;
+                            string code = ReadFieldString(fields, "OcrCode");
+                            string name = ReadFieldString(fields, "OcrName");
+                            string dimStr = ReadFieldString(fields, "DimCode");
+                            ReleaseCom(ref fields);
 
-                        int dim = 0;
-                        if (int.TryParse(dimStr, out int parsedDim) && parsedDim >= 1 && parsedDim <= 5)
-                            dim = parsedDim;
+                            int dim = 0;
+                            if (int.TryParse(dimStr, out int parsedDim) && parsedDim >= 1 && parsedDim <= 5)
+                                dim = parsedDim;
 
-                        RegisterEntry(code, name, dim);
-                        oRec.MoveNext();
+                            RegisterEntry(code, name, dim);
+                            oRec.MoveNext();
+                        }
                     }
                 }
                 catch
@@ -1803,27 +2238,34 @@ namespace SAP_Analytix
                     // Ignorer si OOCR inaccessible
                 }
 
-                // 2. Charger OPRC (Centres de coûts)
+                // 2. Charger OPRC (Centres de coûts) — lecture XML en 1 seul appel COM
                 bool oprcQuerySucceeded = false;
                 try
                 {
                     oRec.DoQuery("SELECT \"PrcCode\", \"PrcName\", \"DimCode\" FROM \"OPRC\"");
                     oprcQuerySucceeded = true;
-                    while (!oRec.EoF)
+                    if (TryParseRecordsetCostCentersXml(oRec, "PrcCode", "PrcName", RegisterEntry, out int xmlRows))
                     {
-                        loadedAnyTable = true;
-                        fields = oRec.Fields;
-                        string code = ReadFieldString(fields, "PrcCode");
-                        string name = ReadFieldString(fields, "PrcName");
-                        string dimStr = ReadFieldString(fields, "DimCode");
-                        ReleaseCom(ref fields);
+                        if (xmlRows > 0) loadedAnyTable = true;
+                    }
+                    else
+                    {
+                        while (!oRec.EoF)
+                        {
+                            loadedAnyTable = true;
+                            fields = oRec.Fields;
+                            string code = ReadFieldString(fields, "PrcCode");
+                            string name = ReadFieldString(fields, "PrcName");
+                            string dimStr = ReadFieldString(fields, "DimCode");
+                            ReleaseCom(ref fields);
 
-                        int dim = 0;
-                        if (int.TryParse(dimStr, out int parsedDim) && parsedDim >= 1 && parsedDim <= 5)
-                            dim = parsedDim;
+                            int dim = 0;
+                            if (int.TryParse(dimStr, out int parsedDim) && parsedDim >= 1 && parsedDim <= 5)
+                                dim = parsedDim;
 
-                        RegisterEntry(code, name, dim);
-                        oRec.MoveNext();
+                            RegisterEntry(code, name, dim);
+                            oRec.MoveNext();
+                        }
                     }
                 }
                 catch
@@ -1841,6 +2283,11 @@ namespace SAP_Analytix
                     }
                     _costCenterCacheLoaded = true;
                     _costCenterCacheLoadedAtUtc = DateTime.UtcNow;
+                    swCache.Stop();
+                    if (_isInteractiveMode)
+                    {
+                        Log($"[PERF] Référentiel OOCR/OPRC préchargé ({_costCenterByKey.Count} clés) en {swCache.ElapsedMilliseconds}ms");
+                    }
                 }
             }
             catch
@@ -1851,6 +2298,63 @@ namespace SAP_Analytix
             {
                 ReleaseCom(ref fields);
                 ReleaseCom(ref oRec);
+            }
+        }
+
+        private static bool TryParseRecordsetCostCentersXml(
+            Recordset oRec,
+            string codeTag,
+            string nameTag,
+            Action<string, string, int> registerEntry,
+            out int rowsParsed)
+        {
+            rowsParsed = 0;
+            try
+            {
+                string xml = oRec.GetAsXML();
+                if (string.IsNullOrWhiteSpace(xml))
+                    return false;
+
+                XDocument doc = XDocument.Parse(xml);
+                if (doc.Root == null)
+                    return false;
+
+                foreach (XElement rowElem in doc.Descendants())
+                {
+                    if (!string.Equals(rowElem.Name.LocalName, "row", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    string code = string.Empty;
+                    string name = string.Empty;
+                    string dimStr = string.Empty;
+
+                    foreach (XElement fieldElem in rowElem.Elements())
+                    {
+                        string local = fieldElem.Name.LocalName;
+                        if (string.Equals(local, codeTag, StringComparison.OrdinalIgnoreCase))
+                            code = (fieldElem.Value ?? string.Empty).Trim();
+                        else if (string.Equals(local, nameTag, StringComparison.OrdinalIgnoreCase))
+                            name = (fieldElem.Value ?? string.Empty).Trim();
+                        else if (string.Equals(local, "DimCode", StringComparison.OrdinalIgnoreCase))
+                            dimStr = (fieldElem.Value ?? string.Empty).Trim();
+                    }
+
+                    int dim = 0;
+                    if (int.TryParse(dimStr, out int parsedDim) && parsedDim >= 1 && parsedDim <= 5)
+                        dim = parsedDim;
+
+                    if (!string.IsNullOrEmpty(code) || !string.IsNullOrEmpty(name))
+                    {
+                        registerEntry(code, name, dim);
+                        rowsParsed++;
+                    }
+                }
+
+                return true;
+            }
+            catch
+            {
+                return false;
             }
         }
 
@@ -2256,6 +2760,12 @@ namespace SAP_Analytix
                     _verificationTimer.Stop();
                     _verificationTimer.Dispose();
                     _verificationTimer = null;
+                }
+
+                if (_uiDispatcher != null)
+                {
+                    _uiDispatcher.Dispose();
+                    _uiDispatcher = null;
                 }
 
                 FlushLogQueue();
