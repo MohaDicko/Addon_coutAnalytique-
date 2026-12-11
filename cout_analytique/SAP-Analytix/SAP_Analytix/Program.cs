@@ -61,8 +61,8 @@ namespace SAP_Analytix
 
         private static readonly TimeSpan CostCenterCacheTtl = TimeSpan.FromMinutes(30);
         private static readonly TimeSpan ItemCacheTtl = TimeSpan.FromMinutes(2);
-        private static readonly TimeSpan TypeLayoutTtl = TimeSpan.FromMinutes(10);
-        private static readonly TimeSpan PendingVerificationTtl = TimeSpan.FromSeconds(6);
+        private static readonly TimeSpan TypeLayoutTtl = TimeSpan.FromMinutes(60);
+        private static readonly TimeSpan PendingVerificationTtl = TimeSpan.FromSeconds(12);
         private const int MaxItemCacheEntries = 2000;
 
         private sealed class CostCenterEntry
@@ -97,6 +97,7 @@ namespace SAP_Analytix
             public string ItemCode;
             public DateTime CreatedAtUtc;
             public int RetryCount;
+            public bool FromValidate;
         }
 
         private enum WriteCellOutcome
@@ -492,7 +493,7 @@ namespace SAP_Analytix
             }
         }
 
-        private static void SchedulePostCflVerification(string formUID, string formTypeEx, int row, string itemCode, int delayMs = 300, int retryCount = 0)
+        private static void SchedulePostCflVerification(string formUID, string formTypeEx, int row, string itemCode, int delayMs = 800, int retryCount = 0, bool fromValidate = false)
         {
             string key = BuildPendingKey(formUID, row);
             lock (_pendingLock)
@@ -510,7 +511,8 @@ namespace SAP_Analytix
                     Row = row,
                     ItemCode = itemCode,
                     CreatedAtUtc = createdAt,
-                    RetryCount = retryCount
+                    RetryCount = retryCount,
+                    FromValidate = fromValidate
                 };
             }
 
@@ -619,6 +621,7 @@ namespace SAP_Analytix
             }
 
             var retryItems = new List<PendingRowVerification>();
+            var waitingForValidateItems = new List<PendingRowVerification>();
 
             _isProcessingEvent = true;
             try
@@ -649,10 +652,14 @@ namespace SAP_Analytix
                         {
                             if (entry.Row <= 0 || entry.Row > rowCount)
                             {
-                                if (entry.RetryCount < 6 && (DateTime.UtcNow - entry.CreatedAtUtc) <= PendingVerificationTtl)
+                                if (entry.RetryCount < 3 && (DateTime.UtcNow - entry.CreatedAtUtc) <= PendingVerificationTtl)
                                 {
                                     entry.RetryCount++;
                                     retryItems.Add(entry);
+                                }
+                                else if ((DateTime.UtcNow - entry.CreatedAtUtc) <= PendingVerificationTtl)
+                                {
+                                    waitingForValidateItems.Add(entry);
                                 }
                                 continue;
                             }
@@ -672,10 +679,19 @@ namespace SAP_Analytix
                                     alreadyFrozen: batchFrozen,
                                     out bool hadNonEditableCell);
 
-                                if (hadNonEditableCell && entry.RetryCount < 6 && (DateTime.UtcNow - entry.CreatedAtUtc) <= PendingVerificationTtl)
+                                if (hadNonEditableCell && (DateTime.UtcNow - entry.CreatedAtUtc) <= PendingVerificationTtl)
                                 {
-                                    entry.RetryCount++;
-                                    retryItems.Add(entry);
+                                    // Si on vient de et_VALIDATE et que la cellule est encore verrouillée, on retente 3 fois ;
+                                    // si on vient seulement du CFL, on laisse l'entrée en attente pour et_VALIDATE sans spammer COM.
+                                    if (entry.FromValidate && entry.RetryCount < 3)
+                                    {
+                                        entry.RetryCount++;
+                                        retryItems.Add(entry);
+                                    }
+                                    else
+                                    {
+                                        waitingForValidateItems.Add(entry);
+                                    }
                                 }
                             }
                         }
@@ -683,7 +699,7 @@ namespace SAP_Analytix
                         swDeferred.Stop();
                         if (_isInteractiveMode)
                         {
-                            Log($"[PERF] DeferredApply Form={config.FormType} Rows={rows.Count} Retries={retryItems.Count} Total={swDeferred.ElapsedMilliseconds}ms");
+                            Log($"[PERF] DeferredApply Form={config.FormType} Rows={rows.Count} Retries={retryItems.Count} WaitingValidate={waitingForValidateItems.Count} Total={swDeferred.ElapsedMilliseconds}ms");
                         }
                     }
                     catch (Exception ex)
@@ -706,10 +722,18 @@ namespace SAP_Analytix
                 _isProcessingEvent = false;
             }
 
-            if (retryItems.Count > 0)
+            if (waitingForValidateItems.Count > 0 || retryItems.Count > 0)
             {
                 lock (_pendingLock)
                 {
+                    foreach (PendingRowVerification w in waitingForValidateItems)
+                    {
+                        string key = BuildPendingKey(w.FormUID, w.Row);
+                        if (!_pendingVerifications.ContainsKey(key))
+                        {
+                            _pendingVerifications[key] = w;
+                        }
+                    }
                     foreach (PendingRowVerification retry in retryItems)
                     {
                         string key = BuildPendingKey(retry.FormUID, retry.Row);
@@ -719,7 +743,10 @@ namespace SAP_Analytix
                         }
                     }
                 }
-                StartTimerOnUiThread(140);
+                if (retryItems.Count > 0)
+                {
+                    StartTimerOnUiThread(150);
+                }
             }
         }
 
@@ -919,12 +946,12 @@ namespace SAP_Analytix
                         }
 
                         int delayMs = isCflEvent
-                            ? 300
-                            : ((resolvedRows.Count > 1 || pendingCount > 1) ? 70 : 25);
+                            ? 800
+                            : ((resolvedRows.Count > 1 || pendingCount > 1) ? 50 : 15);
 
                         foreach (Tuple<int, string, ItemAnalyticalData> item in resolvedRows)
                         {
-                            SchedulePostCflVerification(FormUID, pVal.FormTypeEx, item.Item1, item.Item2, delayMs: delayMs);
+                            SchedulePostCflVerification(FormUID, pVal.FormTypeEx, item.Item1, item.Item2, delayMs: delayMs, fromValidate: !isCflEvent);
                         }
 
                         swTotal.Stop();
