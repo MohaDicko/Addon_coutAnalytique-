@@ -39,26 +39,6 @@ namespace SAP_Analytix
             AllUdfValues.Count > 0;
     }
 
-    internal class CostCenterCacheEntry
-    {
-        public string Code { get; set; }
-        public string Name { get; set; }
-        public int DimCode { get; set; }
-    }
-
-    internal class MatrixColumnMap
-    {
-        public Dictionary<int, string> DimensionCols { get; } = new Dictionary<int, string>();
-        public string PrimaryUdfCol { get; set; } = string.Empty;
-        public HashSet<string> EditableUdfCols { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-    }
-
-    internal class CachedItemEntry
-    {
-        public DateTime LoadedAtUtc { get; set; }
-        public ItemAnalyticalData Data { get; set; }
-    }
-
     public static class Program
     {
         public static SAPbouiCOM.Application sboApplication;
@@ -1530,10 +1510,10 @@ namespace SAP_Analytix
         }
 
         /// <summary>
-        /// Charge en mémoire UNE SEULE FOIS les tables OOCR et OPRC afin d'éviter des requêtes SQL
-        /// répétées à chaque sélection d'article.
+        /// Trouve la colonne de la matrice correspondant exactement à l'axe analytique SAP (1 à 5)
+        /// via son DataBind.Alias (OcrCode, OcrCode2..5) ou son UID standard (2004..2008 / 110000109..110000113 / 10001066..10001072)
         /// </summary>
-        public static void EnsureCostCenterCacheLoaded()
+        public static string FindColumnForDimension(SAPbouiCOM.Matrix oMatrix, int dimCode)
         {
             return FindColumnForDimensionInternal(oMatrix, null, dimCode);
         }
@@ -1548,14 +1528,11 @@ namespace SAP_Analytix
                 // 1. Tester d'abord les UIDs candidats connus pour cette dimension (très rapide, évite le scan complet)
                 if (DimensionColumnCandidates.TryGetValue(dimCode, out string[] candidates))
                 {
-                    fields = oRec.Fields;
-                    string code = ReadFieldString(fields, "OcrCode");
-                    string name = ReadFieldString(fields, "OcrName");
-                    string dimStr = ReadFieldString(fields, "DimCode");
-                    int.TryParse(dimStr, out int dim);
-                    AddCostCenterToCache(code, name, dim);
-                    ReleaseCom(ref fields);
-                    oRec.MoveNext();
+                    foreach (string colUID in candidates)
+                    {
+                        if (ColumnExistsAndEditable(oCols, colUID))
+                            return colUID;
+                    }
                 }
 
                 // 2. Fallback : un seul scan de la matrice (mémorisé dans layout pour toute la vie du formulaire)
@@ -1668,35 +1645,12 @@ namespace SAP_Analytix
             }
             catch
             {
-                // En cas d'erreur au préchargement, on autorisera le fallback SQL unitaire
-                _oocrCacheLoaded = false;
+                return false;
             }
             finally
             {
-                ReleaseCom(ref fields);
-                ReleaseCom(ref oRec);
+                ReleaseCom(ref oCol);
             }
-        }
-
-        private static void AddCostCenterToCache(string code, string name, int dim)
-        {
-            if (string.IsNullOrEmpty(code) && string.IsNullOrEmpty(name))
-                return;
-
-            var entry = new CostCenterCacheEntry
-            {
-                Code = !string.IsNullOrEmpty(code) ? code : name,
-                Name = !string.IsNullOrEmpty(name) ? name : code,
-                DimCode = (dim >= 1 && dim <= 5) ? dim : 0
-            };
-
-            string normCode = NormalizeForComparison(entry.Code);
-            if (!string.IsNullOrEmpty(normCode) && !_oocrCache.ContainsKey(normCode))
-                _oocrCache[normCode] = entry;
-
-            string normName = NormalizeForComparison(entry.Name);
-            if (!string.IsNullOrEmpty(normName) && !_oocrCache.ContainsKey(normName))
-                _oocrCache[normName] = entry;
         }
 
         /// <summary>
@@ -1923,14 +1877,6 @@ namespace SAP_Analytix
 
             ItemAnalyticalData result = new ItemAnalyticalData();
 
-            // Vérifier le cache article (valide 60 secondes)
-            if (_itemCache.TryGetValue(itemCode, out CachedItemEntry cached) &&
-                (DateTime.UtcNow - cached.LoadedAtUtc) < ItemCacheTtl)
-            {
-                return cached.Data;
-            }
-
-            ItemAnalyticalData result = new ItemAnalyticalData();
             Recordset oRec = null;
             SAPbobsCOM.Fields fields = null;
 
@@ -2088,23 +2034,6 @@ namespace SAP_Analytix
             return result;
         }
 
-        private static bool IsTrackedOitmColumn(string name)
-        {
-            if (string.IsNullOrEmpty(name))
-                return false;
-
-            if (string.Equals(name, "OcrCode", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(name, "OcrCode2", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(name, "OcrCode3", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(name, "OcrCode4", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(name, "OcrCode5", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-
-            return name.StartsWith("U_", StringComparison.OrdinalIgnoreCase) && IsAnalyticalUdfFieldName(name);
-        }
-
         private static bool IsAnalyticalUdfFieldName(string name)
         {
             return name.IndexOf("Analyt", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -2199,6 +2128,7 @@ namespace SAP_Analytix
                 oRec = (Recordset)oCompany.GetBusinessObject(BoObjectTypes.BoRecordset);
                 string safeVal = codeOrName.Replace("'", "''");
 
+                // 1. Recherche exacte (insensible à la casse) dans OOCR par OcrCode ou OcrName
                 string query = $"SELECT \"OcrCode\", \"OcrName\", \"DimCode\" FROM \"OOCR\" WHERE UPPER(\"OcrCode\") = UPPER('{safeVal}') OR UPPER(\"OcrName\") = UPPER('{safeVal}')";
                 oRec.DoQuery(query);
 
@@ -2218,6 +2148,7 @@ namespace SAP_Analytix
                     return resolvedDim;
                 }
 
+                // 2. Fallback dans OPRC (Centres de coûts : PrcCode / PrcName / DimCode)
                 ReleaseCom(ref fields);
                 string queryOprc = $"SELECT \"PrcCode\", \"PrcName\", \"DimCode\" FROM \"OPRC\" WHERE UPPER(\"PrcCode\") = UPPER('{safeVal}') OR UPPER(\"PrcName\") = UPPER('{safeVal}')";
                 oRec.DoQuery(queryOprc);
