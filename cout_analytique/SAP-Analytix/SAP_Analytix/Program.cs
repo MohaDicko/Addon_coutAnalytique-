@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -57,8 +58,9 @@ namespace SAP_Analytix
         // CACHES MÉMOIRE (éliminent les requêtes SQL et scans COM répétitifs)
         // =====================================================================
 
-        private static readonly TimeSpan CostCenterCacheTtl = TimeSpan.FromMinutes(5);
-        private static readonly TimeSpan ItemCacheTtl = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan CostCenterCacheTtl = TimeSpan.FromMinutes(30);
+        private static readonly TimeSpan ItemCacheTtl = TimeSpan.FromMinutes(2);
+        private static readonly TimeSpan TypeLayoutTtl = TimeSpan.FromMinutes(10);
         private static readonly TimeSpan PendingVerificationTtl = TimeSpan.FromSeconds(3);
         private const int MaxItemCacheEntries = 2000;
 
@@ -112,6 +114,9 @@ namespace SAP_Analytix
         private static readonly Dictionary<string, CostCenterEntry> _costCenterByKey =
             new Dictionary<string, CostCenterEntry>(StringComparer.OrdinalIgnoreCase);
 
+        // Valeurs déjà recherchées en base et introuvables dans OOCR/OPRC (évite de rejouer 2 requêtes SQL à chaque article)
+        private static readonly HashSet<string> _costCenterMisses = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         // Cache court par ItemCode
         private static readonly Dictionary<string, CachedItemEntry> _itemAnalyticalCache =
             new Dictionary<string, CachedItemEntry>(StringComparer.OrdinalIgnoreCase);
@@ -119,6 +124,11 @@ namespace SAP_Analytix
         // Cache des colonnes analytiques découvertes par FormUID (évite de scanner les ~150 colonnes à chaque ligne)
         private static readonly Dictionary<string, FormColumnLayout> _formColumnCache =
             new Dictionary<string, FormColumnLayout>(StringComparer.Ordinal);
+
+        // Modèle de colonnes validé par type de formulaire (FormTypeEx) : réutilisé par tous les nouveaux documents du même type
+        // => le scan COM des colonnes n'est fait qu'une seule fois par type de document et non à chaque nouvelle fenêtre.
+        private static readonly Dictionary<string, FormColumnLayout> _typeLayoutTemplates =
+            new Dictionary<string, FormColumnLayout>(StringComparer.OrdinalIgnoreCase);
 
         // Vérification différée post-CFL (au cas où SAP écrase le centre de coût juste après et_CHOOSE_FROM_LIST)
         private static readonly Dictionary<string, PendingRowVerification> _pendingVerifications =
@@ -219,8 +229,10 @@ namespace SAP_Analytix
             _costCenterCacheLoaded = false;
             _costCenterCacheLoadedAtUtc = DateTime.MinValue;
             _costCenterByKey.Clear();
+            _costCenterMisses.Clear();
             _itemAnalyticalCache.Clear();
             _formColumnCache.Clear();
+            _typeLayoutTemplates.Clear();
             _pendingVerifications.Clear();
             _lastSelectedItemCode = string.Empty;
             _lastSelectedRow = -1;
@@ -231,7 +243,12 @@ namespace SAP_Analytix
         {
             try
             {
-                _logQueue.Enqueue($"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}");
+                string entry = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {message}";
+                if (_isInteractiveMode)
+                {
+                    Trace.WriteLine(entry);
+                }
+                _logQueue.Enqueue(entry);
                 if (Interlocked.CompareExchange(ref _logFlushScheduled, 1, 0) == 0)
                 {
                     ThreadPool.QueueUserWorkItem(_ => FlushLogQueue());
@@ -603,6 +620,12 @@ namespace SAP_Analytix
 
             try
             {
+                // DIAGNOSTIC : trace de chaque événement reçu (permet de situer précisément où les secondes sont perdues)
+                if (_isInteractiveMode && pVal != null && pVal.ItemUID == "38")
+                {
+                    Log($"[EVT] {(pVal.BeforeAction ? "BEFORE" : "AFTER ")} {pVal.EventType} Form={pVal.FormTypeEx} Row={pVal.Row} Col={pVal.ColUID} Changed={pVal.ItemChanged} Busy={_isProcessingEvent}");
+                }
+
                 if (pVal == null || pVal.BeforeAction)
                     return;
 
@@ -637,6 +660,8 @@ namespace SAP_Analytix
                     return;
 
                 _isProcessingEvent = true;
+                Stopwatch swTotal = Stopwatch.StartNew();
+                long dbMs = 0;
 
                 SAPbouiCOM.Form oForm = null;
                 SAPbouiCOM.Matrix oMatrix = null;
@@ -715,6 +740,7 @@ namespace SAP_Analytix
                         return;
 
                     // Pré-résolution des données analytiques (quasi instantané grâce aux caches)
+                    Stopwatch swDb = Stopwatch.StartNew();
                     var resolvedRows = new List<Tuple<int, string, ItemAnalyticalData>>(rowsToProcess.Count);
                     foreach (Tuple<int, string> pair in rowsToProcess)
                     {
@@ -735,6 +761,8 @@ namespace SAP_Analytix
 
                         resolvedRows.Add(Tuple.Create(targetRow, itemCode, analyticalData));
                     }
+                    swDb.Stop();
+                    dbMs = swDb.ElapsedMilliseconds;
 
                     if (resolvedRows.Count == 0)
                         return;
@@ -781,6 +809,12 @@ namespace SAP_Analytix
                         {
                             TryFreezeForm(oForm, false);
                         }
+                    }
+
+                    swTotal.Stop();
+                    if (_isInteractiveMode)
+                    {
+                        Log($"[PERF] Evt={pVal.EventType} Form={pVal.FormTypeEx} Row={pVal.Row} Col={pVal.ColUID} Rows={resolvedRows.Count} Total={swTotal.ElapsedMilliseconds}ms (DB/Cache={dbMs}ms, Ecriture={swTotal.ElapsedMilliseconds - dbMs}ms)");
                     }
                 }
                 catch (Exception ex)
@@ -871,7 +905,8 @@ namespace SAP_Analytix
             List<string> alreadySetSummary = new List<string>();
             bool anyColumnFound = false;
 
-            FormColumnLayout layout = GetOrCreateFormLayout(formUID);
+            FormColumnLayout layout = GetOrCreateFormLayout(formUID, config.FormType);
+            Stopwatch swPrep = Stopwatch.StartNew();
 
             // Liste des variantes de valeur à essayer (code brut, code OcrCode résolu, libellé OcrName résolu)
             List<string> BuildCandidates(string primaryVal, bool includeGlobalResolved)
@@ -946,7 +981,7 @@ namespace SAP_Analytix
             if (!string.IsNullOrEmpty(data.CustomUdfValue))
             {
                 List<string> customCandidates = BuildCandidates(data.CustomUdfValue, includeGlobalResolved: true);
-                string udfColUID = FindCustomUdfColumnUIDCached(oMatrix, layout, config.CostCenterCol);
+                string udfColUID = FindCustomUdfColumnUIDCached(oMatrix, layout, config.CostCenterCol, allowFullMatrixScan: !anyColumnFound);
                 if (!string.IsNullOrEmpty(udfColUID))
                 {
                     AddTarget(udfColUID, $"{udfColUID}: '{data.CustomUdfValue}'", customCandidates);
@@ -968,6 +1003,7 @@ namespace SAP_Analytix
                 if (layout != null && (DateTime.UtcNow - layout.CachedAtUtc).TotalSeconds > 3)
                 {
                     _formColumnCache.Remove(formUID);
+                    _typeLayoutTemplates.Remove(config.FormType);
                 }
 
                 string msg = $"SAP_Analytix : Colonnes analytiques introuvables ou masquées dans [{config.FormName}]. Activez les axes (1 à 5) ou '{config.CostCenterCol}' dans Paramètres de formulaire.";
@@ -976,12 +1012,18 @@ namespace SAP_Analytix
                 return false;
             }
 
-            // Écriture dans les cellules : on ne gèle le formulaire que si au moins une écriture est nécessaire
+            swPrep.Stop();
+            if (_isInteractiveMode)
+                Log($"[PERF] Row={row} Recherche colonnes={swPrep.ElapsedMilliseconds}ms Cibles={targets.Count}");
+
+            // Écriture dans les cellules : on ne gèle le formulaire que si plusieurs cellules sont modifiées
             bool localFrozen = false;
+            bool anyWriteFailed = false;
             try
             {
                 foreach (Tuple<string, string, List<string>> target in targets)
                 {
+                    Stopwatch swCell = Stopwatch.StartNew();
                     WriteCellOutcome outcome = WriteValueToMatrixCell(
                         oMatrix,
                         layout,
@@ -990,11 +1032,14 @@ namespace SAP_Analytix
                         target.Item3,
                         beforeWrite: () =>
                         {
-                            if (!alreadyFrozen && !localFrozen)
+                            if (targets.Count > 1 && !alreadyFrozen && !localFrozen)
                             {
                                 localFrozen = TryFreezeForm(oForm, true);
                             }
                         });
+                    swCell.Stop();
+                    if (_isInteractiveMode)
+                        Log($"[PERF] Row={row} Ecriture col={target.Item1} -> {outcome} en {swCell.ElapsedMilliseconds}ms");
 
                     if (outcome == WriteCellOutcome.Written)
                     {
@@ -1008,6 +1053,8 @@ namespace SAP_Analytix
                     {
                         // La colonne a peut-être été masquée/verrouillée dans Paramètres de formulaire
                         _formColumnCache.Remove(formUID);
+                        _typeLayoutTemplates.Remove(config.FormType);
+                        anyWriteFailed = true;
                     }
                 }
             }
@@ -1017,6 +1064,13 @@ namespace SAP_Analytix
                 {
                     TryFreezeForm(oForm, false);
                 }
+            }
+
+            // Mémorise le layout validé comme modèle pour les prochains documents du même type
+            if (!anyWriteFailed && layout != null && !string.IsNullOrEmpty(config.FormType) &&
+                (writtenSummary.Count > 0 || alreadySetSummary.Count > 0))
+            {
+                _typeLayoutTemplates[config.FormType] = layout;
             }
 
             if (writtenSummary.Count > 0)
@@ -1268,14 +1322,24 @@ namespace SAP_Analytix
             return sb.ToString().Normalize(NormalizationForm.FormC);
         }
 
-        private static FormColumnLayout GetOrCreateFormLayout(string formUID)
+        private static FormColumnLayout GetOrCreateFormLayout(string formUID, string formTypeEx = null)
         {
             if (string.IsNullOrEmpty(formUID))
                 return null;
 
             if (!_formColumnCache.TryGetValue(formUID, out FormColumnLayout layout))
             {
-                layout = new FormColumnLayout();
+                // Réutilise le modèle de colonnes déjà validé pour ce type de document (évite un nouveau scan COM)
+                if (!string.IsNullOrEmpty(formTypeEx) &&
+                    _typeLayoutTemplates.TryGetValue(formTypeEx, out FormColumnLayout template) &&
+                    (DateTime.UtcNow - template.CachedAtUtc) < TypeLayoutTtl)
+                {
+                    layout = template;
+                }
+                else
+                {
+                    layout = new FormColumnLayout();
+                }
                 _formColumnCache[formUID] = layout;
             }
             return layout;
@@ -1296,14 +1360,14 @@ namespace SAP_Analytix
             return found;
         }
 
-        private static string FindCustomUdfColumnUIDCached(SAPbouiCOM.Matrix oMatrix, FormColumnLayout layout, string preferredCol)
+        private static string FindCustomUdfColumnUIDCached(SAPbouiCOM.Matrix oMatrix, FormColumnLayout layout, string preferredCol, bool allowFullMatrixScan = true)
         {
             if (layout != null && layout.CustomUdfChecked)
             {
                 return layout.CustomUdfColumn;
             }
 
-            string found = FindCustomUdfColumnUIDInternal(oMatrix, layout, preferredCol);
+            string found = FindCustomUdfColumnUIDInternal(oMatrix, layout, preferredCol, allowFullMatrixScan);
             if (layout != null)
             {
                 layout.CustomUdfChecked = true;
@@ -1493,10 +1557,10 @@ namespace SAP_Analytix
 
         public static string FindCustomUdfColumnUID(SAPbouiCOM.Matrix oMatrix, string preferredCol)
         {
-            return FindCustomUdfColumnUIDInternal(oMatrix, null, preferredCol);
+            return FindCustomUdfColumnUIDInternal(oMatrix, null, preferredCol, allowFullMatrixScan: true);
         }
 
-        private static string FindCustomUdfColumnUIDInternal(SAPbouiCOM.Matrix oMatrix, FormColumnLayout layout, string preferredCol)
+        private static string FindCustomUdfColumnUIDInternal(SAPbouiCOM.Matrix oMatrix, FormColumnLayout layout, string preferredCol, bool allowFullMatrixScan = true)
         {
             SAPbouiCOM.Columns oCols = null;
             try
@@ -1514,6 +1578,9 @@ namespace SAP_Analytix
                     if (ColumnExistsAndEditable(oCols, candidate))
                         return candidate;
                 }
+
+                if (!allowFullMatrixScan)
+                    return string.Empty;
 
                 // Si aucun UDF candidat direct trouvé, un seul scan mémorisé dans le layout du formulaire
                 if (layout != null)
@@ -1665,7 +1732,10 @@ namespace SAP_Analytix
             if (oCompany == null || !oCompany.Connected)
                 return;
 
-            if (!forceRefresh && _costCenterCacheLoaded && (DateTime.UtcNow - _costCenterCacheLoadedAtUtc) < CostCenterCacheTtl)
+            // Le référentiel est chargé au démarrage ; on ne le recharge JAMAIS de façon synchrone pendant la saisie
+            // (un rechargement complet OOCR+OPRC ligne par ligne en COM bloquait SAP plusieurs secondes).
+            // Un code inconnu est résolu par requête unitaire dans ResolveCostCenterInSap.
+            if (!forceRefresh && _costCenterCacheLoaded)
                 return;
 
             Recordset oRec = null;
@@ -1764,6 +1834,7 @@ namespace SAP_Analytix
                 if (loadedAnyTable || (oocrQuerySucceeded && oprcQuerySucceeded))
                 {
                     _costCenterByKey.Clear();
+                    _costCenterMisses.Clear();
                     foreach (KeyValuePair<string, CostCenterEntry> kvp in freshMap)
                     {
                         _costCenterByKey[kvp.Key] = kvp.Value;
@@ -2043,8 +2114,9 @@ namespace SAP_Analytix
                     return resolvedDim;
                 }
 
-                // Déjà préchargé en entier : inutile d'exécuter 2 requêtes SQL supplémentaires si le cache est récent
-                return 0;
+                // Valeur déjà cherchée en base et inexistante : pas de nouvelle requête
+                if (_costCenterMisses.Contains(normKey))
+                    return 0;
             }
 
             // Fallback unitaire (si le préchargement global n'a pas pu tourner, ex. certains mocks)
@@ -2072,6 +2144,7 @@ namespace SAP_Analytix
                     }
                     if (string.IsNullOrEmpty(resolvedCode))
                         resolvedCode = codeOrName;
+                    RememberResolvedCostCenter(normKey, resolvedCode, resolvedName, resolvedDim);
                     return resolvedDim;
                 }
 
@@ -2092,8 +2165,12 @@ namespace SAP_Analytix
                     }
                     if (string.IsNullOrEmpty(resolvedCode))
                         resolvedCode = codeOrName;
+                    RememberResolvedCostCenter(normKey, resolvedCode, resolvedName, resolvedDim);
                     return resolvedDim;
                 }
+
+                if (_costCenterCacheLoaded && !string.IsNullOrEmpty(normKey))
+                    _costCenterMisses.Add(normKey);
             }
             catch
             {
@@ -2106,6 +2183,18 @@ namespace SAP_Analytix
             }
 
             return 0;
+        }
+
+        private static void RememberResolvedCostCenter(string normKey, string code, string name, int dim)
+        {
+            if (!_costCenterCacheLoaded || string.IsNullOrEmpty(normKey))
+                return;
+
+            var entry = new CostCenterEntry { Code = code, Name = name ?? string.Empty, DimCode = dim };
+            _costCenterByKey[normKey] = entry;
+            string normCode = NormalizeForComparison(code);
+            if (!string.IsNullOrEmpty(normCode) && !_costCenterByKey.ContainsKey(normCode))
+                _costCenterByKey[normCode] = entry;
         }
 
         public static int GetDimensionForCostCenter(string costCenterCode)

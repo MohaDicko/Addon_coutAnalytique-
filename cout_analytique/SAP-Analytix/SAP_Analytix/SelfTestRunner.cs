@@ -462,9 +462,41 @@ namespace SAP_Analytix
                 ItemEvent evt2 = CreateMockItemEvent("139", "38", "1", 1, BoEventTypes.et_VALIDATE, itemChanged: true, cflItemCodes: null);
                 Program.SBO_Application_ItemEvent("F_CLOSABLE", ref evt2, out _);
 
+                // Le mod\u00e8le par type de formulaire (FormTypeEx) est r\u00e9utilis\u00e9 : plus de re-scan COM, mais l'\u00e9criture reste correcte
                 return scansBeforeClose > 0 &&
-                       telemetry.ColumnsPropertyAccessCount > scansBeforeClose &&
+                       telemetry.ColumnsPropertyAccessCount == scansBeforeClose &&
                        telemetry.WrittenByRow[1] == "CC-CLOSE";
+            });
+
+            // Test 16 : un nouveau document du m\u00eame type r\u00e9utilise le mod\u00e8le de colonnes (0 scan COM suppl\u00e9mentaire)
+            AssertTest("Perf : nouveau document du m\u00eame type -> 0 scan de colonnes, valeur \u00e9crite correctement", () =>
+            {
+                SetupMockEnvironment(
+                    itemsByCode: new Dictionary<string, Dictionary<string, string>>
+                    {
+                        { "ART-TPL", new Dictionary<string, string> { { "U_Analytique", "CC-TPL" } } }
+                    },
+                    oocrEntries: new List<Tuple<string, string, int>> { Tuple.Create("CC-TPL", "Tpl", 1) },
+                    cufdAliases: new List<string> { "Analytique" },
+                    matrixColName: "2004",
+                    matrixColAlias: "OcrCode",
+                    itemCellValue: "ART-TPL",
+                    useComboBox: false,
+                    comboValidValues: null,
+                    onStatusText: null,
+                    out MockTelemetry telemetry);
+
+                ItemEvent evtA = CreateMockItemEvent("139", "38", "1", 1, BoEventTypes.et_VALIDATE, itemChanged: true, cflItemCodes: null);
+                Program.SBO_Application_ItemEvent("F_DOC_A", ref evtA, out _);
+                int scansAfterFirst = telemetry.ColumnsPropertyAccessCount;
+
+                telemetry.WrittenByRow[1] = "";
+                ItemEvent evtB = CreateMockItemEvent("139", "38", "1", 1, BoEventTypes.et_VALIDATE, itemChanged: true, cflItemCodes: null);
+                Program.SBO_Application_ItemEvent("F_DOC_B", ref evtB, out _);
+
+                return scansAfterFirst > 0 &&
+                       telemetry.ColumnsPropertyAccessCount == scansAfterFirst &&
+                       telemetry.WrittenByRow[1] == "CC-TPL";
             });
 
             LogLine("------------------------------------------------------------");
