@@ -776,12 +776,6 @@ namespace SAP_Analytix
 
             try
             {
-                // DIAGNOSTIC : trace de chaque événement reçu (permet de situer précisément où les secondes sont perdues)
-                if (_isInteractiveMode && pVal != null && pVal.ItemUID == "38")
-                {
-                    Log($"[EVT] {(pVal.BeforeAction ? "BEFORE" : "AFTER ")} {pVal.EventType} Form={pVal.FormTypeEx} Row={pVal.Row} Col={pVal.ColUID} Changed={pVal.ItemChanged} Busy={_isProcessingEvent}");
-                }
-
                 if (pVal == null || pVal.BeforeAction)
                     return;
 
