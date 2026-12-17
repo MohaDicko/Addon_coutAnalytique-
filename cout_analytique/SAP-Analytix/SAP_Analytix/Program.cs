@@ -257,6 +257,7 @@ namespace SAP_Analytix
                 if (_isInteractiveMode)
                 {
                     Trace.WriteLine(entry);
+                    try { Console.WriteLine(entry); } catch { }
                 }
                 _logQueue.Enqueue(entry);
                 if (Interlocked.CompareExchange(ref _logFlushScheduled, 1, 0) == 0)
@@ -813,7 +814,13 @@ namespace SAP_Analytix
                     return;
 
                 if (string.IsNullOrEmpty(pVal.FormTypeEx) || !FormConfigurations.TryGetValue(pVal.FormTypeEx, out FormConfig config))
+                {
+                    if (_isInteractiveMode && pVal.EventType == BoEventTypes.et_CHOOSE_FROM_LIST)
+                    {
+                        Log($"[DIAG] Formulaire non géré ignoré : FormTypeEx='{pVal.FormTypeEx}' ItemUID='{pVal.ItemUID}' Col='{pVal.ColUID}' Row={pVal.Row}");
+                    }
                     return;
+                }
 
                 if (pVal.ItemUID != config.MatrixUID || pVal.Row <= 0)
                     return;
@@ -823,13 +830,20 @@ namespace SAP_Analytix
                     return;
 
                 bool isCflEvent = pVal.EventType == BoEventTypes.et_CHOOSE_FROM_LIST;
+                bool hasPending = pVal.EventType == BoEventTypes.et_VALIDATE && HasPendingVerification(FormUID, pVal.Row);
                 bool isValidateEvent =
                     pVal.EventType == BoEventTypes.et_VALIDATE &&
-                    (pVal.ItemChanged || HasPendingVerification(FormUID, pVal.Row));
+                    (pVal.ItemChanged || hasPending);
 
                 // On ne déclenche PLUS sur et_LOST_FOCUS (cause majeure de freezes à la navigation)
                 if (!isCflEvent && !isValidateEvent)
+                {
+                    if (_isInteractiveMode && pVal.EventType == BoEventTypes.et_VALIDATE)
+                    {
+                        Log($"[DIAG] et_VALIDATE ignoré sur Col={pVal.ColUID} Row={pVal.Row} (ItemChanged={pVal.ItemChanged}, Pending={hasPending})");
+                    }
                     return;
+                }
 
                 _isProcessingEvent = true;
                 Stopwatch swTotal = Stopwatch.StartNew();
@@ -1778,6 +1792,7 @@ namespace SAP_Analytix
 
                 int totalColsParsed = 0;
                 var editableUdfs = new List<string>();
+                var skippedAnalyticalCols = new List<string>();
 
                 foreach (XElement colElem in matrixElem.Descendants())
                 {
@@ -1792,19 +1807,6 @@ namespace SAP_Analytix
                     bool isVisible = IsXmlTruthy(GetXmlAttrIgnoreCase(colElem, "visible"), defaultIfMissing: true);
                     bool isEditable = IsXmlTruthy(GetXmlAttrIgnoreCase(colElem, "editable"), defaultIfMissing: true);
 
-                    if (!isVisible || !isEditable)
-                    {
-                        layout.CheckedMatrixColumns[colUid] = false;
-                        continue;
-                    }
-
-                    layout.CheckedMatrixColumns[colUid] = true;
-
-                    if (colUid.StartsWith("U_", StringComparison.OrdinalIgnoreCase))
-                    {
-                        editableUdfs.Add(colUid);
-                    }
-
                     int dim = ParseDimensionFromAlias(colUid);
                     if (dim == 0)
                     {
@@ -1817,6 +1819,27 @@ namespace SAP_Analytix
                                 break;
                             }
                         }
+                    }
+
+                    if (!isVisible || !isEditable)
+                    {
+                        layout.CheckedMatrixColumns[colUid] = false;
+                        if (dim >= 1 && dim <= 5)
+                        {
+                            skippedAnalyticalCols.Add($"Axe{dim}(col {colUid}: visible={isVisible}, editable={isEditable})");
+                        }
+                        else if (colUid.StartsWith("U_", StringComparison.OrdinalIgnoreCase) && IsAnalyticalUdfFieldName(colUid))
+                        {
+                            skippedAnalyticalCols.Add($"{colUid}(visible={isVisible}, editable={isEditable})");
+                        }
+                        continue;
+                    }
+
+                    layout.CheckedMatrixColumns[colUid] = true;
+
+                    if (colUid.StartsWith("U_", StringComparison.OrdinalIgnoreCase))
+                    {
+                        editableUdfs.Add(colUid);
                     }
 
                     if (dim >= 1 && dim <= 5 && !layout.DimensionColumns.ContainsKey(dim))
@@ -1889,6 +1912,10 @@ namespace SAP_Analytix
                 {
                     string udfInfo = string.IsNullOrEmpty(layout.CustomUdfColumn) ? "aucun" : layout.CustomUdfColumn;
                     Log($"[PERF] XML Layout FormType={formTypeEx} ({totalColsParsed} cols) -> [{string.Join(", ", summaryParts)}] UDF={udfInfo} en {swXml.ElapsedMilliseconds}ms");
+                    if (skippedAnalyticalCols.Count > 0)
+                    {
+                        Log($"[DIAG] Colonnes analytiques IGNORÉES sur ce profil utilisateur ({formTypeEx}) : {string.Join(", ", skippedAnalyticalCols)}");
+                    }
                 }
                 return true;
             }
