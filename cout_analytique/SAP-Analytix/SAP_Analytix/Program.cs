@@ -223,7 +223,8 @@ namespace SAP_Analytix
             { "540000988",  new FormConfig { FormType = "540000988",  FormName = "Offre d'Achat", MatrixUID = "38", ItemCodeCol = "1", CostCenterCol = "U_DocAnalytique" } }
         };
 
-        private static string LogFilePath => Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "SAP_Analytix_debug.log");
+        private static string _resolvedLogPath;
+        private static string LogFilePath => _resolvedLogPath ?? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "SAP_Analytix_debug.log");
 
         /// <summary>
         /// Réinitialise tous les caches en mémoire (utile au changement de société et pour les tests unitaires).
@@ -281,7 +282,22 @@ namespace SAP_Analytix
 
                 if (sb.Length > 0)
                 {
-                    File.AppendAllText(LogFilePath, sb.ToString());
+                    string text = sb.ToString();
+                    try
+                    {
+                        File.AppendAllText(LogFilePath, text);
+                    }
+                    catch
+                    {
+                        // Si le dossier d'installation (ex: Program Files) est en lecture seule pour un utilisateur non-admin,
+                        // on bascule automatiquement vers %LOCALAPPDATA%\SAP_Analytix\SAP_Analytix_debug.log
+                        string localDir = Path.Combine(
+                            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                            "SAP_Analytix");
+                        Directory.CreateDirectory(localDir);
+                        _resolvedLogPath = Path.Combine(localDir, "SAP_Analytix_debug.log");
+                        File.AppendAllText(_resolvedLogPath, text);
+                    }
                 }
             }
             catch
@@ -361,7 +377,7 @@ namespace SAP_Analytix
                     return;
                 }
 
-                Log($"Connecté à la société : {oCompany.CompanyName} ({oCompany.CompanyDB})");
+                Log($"Connecté à la société : {oCompany.CompanyName} ({oCompany.CompanyDB}) | Utilisateur : {oCompany.UserName}");
 
                 // 4. Préchargement des métadonnées OITM (CUFD) et du référentiel OOCR/OPRC en mémoire
                 EnsureOitmSchemaLoaded();
@@ -679,18 +695,24 @@ namespace SAP_Analytix
                                     alreadyFrozen: batchFrozen,
                                     out bool hadNonEditableCell);
 
-                                if (hadNonEditableCell && (DateTime.UtcNow - entry.CreatedAtUtc) <= PendingVerificationTtl)
+                                if (hadNonEditableCell)
                                 {
                                     // Si on vient de et_VALIDATE et que la cellule est encore verrouillée, on retente 3 fois ;
                                     // si on vient seulement du CFL, on laisse l'entrée en attente pour et_VALIDATE sans spammer COM.
-                                    if (entry.FromValidate && entry.RetryCount < 3)
+                                    if (entry.FromValidate && entry.RetryCount < 3 && (DateTime.UtcNow - entry.CreatedAtUtc) <= PendingVerificationTtl)
                                     {
                                         entry.RetryCount++;
                                         retryItems.Add(entry);
                                     }
-                                    else
+                                    else if (!entry.FromValidate && (DateTime.UtcNow - entry.CreatedAtUtc) <= PendingVerificationTtl)
                                     {
                                         waitingForValidateItems.Add(entry);
+                                    }
+                                    else if (entry.FromValidate)
+                                    {
+                                        string lockMsg = $"SAP_Analytix [{config.FormName}] ligne {entry.Row} : colonne analytique non modifiable par cet utilisateur.";
+                                        Log(lockMsg);
+                                        sboApplication?.StatusBar?.SetText(lockMsg, BoMessageTime.bmt_Short, BoStatusBarMessageType.smt_Warning);
                                     }
                                 }
                             }
